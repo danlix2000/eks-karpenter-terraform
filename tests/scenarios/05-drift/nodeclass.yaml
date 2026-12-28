@@ -1,0 +1,34 @@
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: drift-demo
+  labels:
+    app.kubernetes.io/part-of: eks-karpenter-terraform
+spec:
+  role: ${KARPENTER_NODE_ROLE}
+  # The scenario changes this alias to ${AMI_ALIAS_DRIFT_TARGET} to trigger drift
+  amiSelectorTerms:
+    - alias: ${AMI_ALIAS}
+  subnetSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: ${CLUSTER_NAME}
+  securityGroupSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: ${CLUSTER_NAME}
+  metadataOptions:
+    httpEndpoint: enabled
+    httpProtocolIPv6: disabled
+    httpPutResponseHopLimit: 1
+    httpTokens: required
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs:
+        volumeSize: 20Gi
+        volumeType: gp3
+        encrypted: true
+        deleteOnTermination: true
+  tags:
+    Project: eks-karpenter-terraform
+    Environment: demo
+    ManagedBy: karpenter
+    Cluster: ${CLUSTER_NAME}

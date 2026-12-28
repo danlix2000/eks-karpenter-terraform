@@ -1,0 +1,46 @@
+# Same shape as the buffer chunk, so each pod uses exactly one chunk of spare capacity
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: buffer-consumer
+  namespace: karpenter-tests
+  labels:
+    app: buffer-consumer
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: buffer-consumer
+  template:
+    metadata:
+      labels:
+        app: buffer-consumer
+    spec:
+      terminationGracePeriodSeconds: 0
+      nodeSelector:
+        scenario: buffer
+      tolerations:
+        - key: scenario
+          operator: Equal
+          value: buffer
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pause
+          image: public.ecr.aws/eks-distro/kubernetes/pause:3.10
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1Gi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

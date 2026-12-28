@@ -1,0 +1,42 @@
+# The AWS FIS experiment template targets instances with the tag karpenter.sh/nodepool=spot-interruption
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: spot-interruption
+  labels:
+    app.kubernetes.io/part-of: eks-karpenter-terraform
+spec:
+  template:
+    metadata:
+      labels:
+        scenario: spot-interruption
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: default
+      taints:
+        - key: scenario
+          value: spot-interruption
+          effect: NoSchedule
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64", "arm64"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot"]
+        - key: karpenter.k8s.aws/instance-category
+          operator: In
+          values: ["c", "m", "r"]
+        - key: karpenter.k8s.aws/instance-generation
+          operator: Gt
+          values: ["5"]
+        - key: karpenter.k8s.aws/instance-cpu
+          operator: In
+          values: ["2", "4"]
+  limits:
+    cpu: "16"
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m

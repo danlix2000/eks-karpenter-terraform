@@ -1,0 +1,112 @@
+# Every pod in the group needs its own node, so the NodePool grows to six nodes
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: budget-app
+  namespace: karpenter-tests
+  labels:
+    app: budget-app
+    group: budgets
+spec:
+  replicas: 5
+  selector:
+    matchLabels:
+      app: budget-app
+  template:
+    metadata:
+      labels:
+        app: budget-app
+        group: budgets
+    spec:
+      terminationGracePeriodSeconds: 0
+      nodeSelector:
+        scenario: budgets
+      tolerations:
+        - key: scenario
+          operator: Equal
+          value: budgets
+          effect: NoSchedule
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  group: budgets
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pause
+          image: public.ecr.aws/eks-distro/kubernetes/pause:3.10
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: protected-app
+  namespace: karpenter-tests
+  labels:
+    app: protected-app
+    group: budgets
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: protected-app
+  template:
+    metadata:
+      labels:
+        app: protected-app
+        group: budgets
+      annotations:
+        karpenter.sh/do-not-disrupt: "true"
+    spec:
+      terminationGracePeriodSeconds: 0
+      nodeSelector:
+        scenario: budgets
+      tolerations:
+        - key: scenario
+          operator: Equal
+          value: budgets
+          effect: NoSchedule
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  group: budgets
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pause
+          image: public.ecr.aws/eks-distro/kubernetes/pause:3.10
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

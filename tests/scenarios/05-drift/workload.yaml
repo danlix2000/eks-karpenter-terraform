@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: drift-app
+  namespace: karpenter-tests
+  labels:
+    app: drift-app
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: drift-app
+  template:
+    metadata:
+      labels:
+        app: drift-app
+    spec:
+      terminationGracePeriodSeconds: 0
+      nodeSelector:
+        scenario: drift
+      tolerations:
+        - key: scenario
+          operator: Equal
+          value: drift
+          effect: NoSchedule
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: drift-app
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pause
+          image: public.ecr.aws/eks-distro/kubernetes/pause:3.10
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

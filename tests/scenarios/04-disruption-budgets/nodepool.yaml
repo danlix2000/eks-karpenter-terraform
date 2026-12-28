@@ -1,0 +1,51 @@
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: budgets
+  labels:
+    app.kubernetes.io/part-of: eks-karpenter-terraform
+spec:
+  template:
+    metadata:
+      labels:
+        scenario: budgets
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: default
+      taints:
+        - key: scenario
+          value: budgets
+          effect: NoSchedule
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64", "arm64"]
+        # Spot interruptions ignore budgets and would distort the concurrency measurement
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+        - key: karpenter.k8s.aws/instance-category
+          operator: In
+          values: ["c", "m"]
+        - key: karpenter.k8s.aws/instance-generation
+          operator: Gt
+          values: ["5"]
+        - key: karpenter.k8s.aws/instance-cpu
+          operator: In
+          values: ["2"]
+      # No terminationGracePeriod: with one, drift also selects nodes that run
+      # karpenter.sh/do-not-disrupt pods and drains them when the period ends
+  limits:
+    cpu: "16"
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 5m
+    # Replace drifted nodes one at a time, never consolidate underutilised nodes,
+    # and leave empty nodes unrestricted
+    budgets:
+      - nodes: "1"
+        reasons: ["Drifted"]
+      - nodes: "0"
+        reasons: ["Underutilized"]

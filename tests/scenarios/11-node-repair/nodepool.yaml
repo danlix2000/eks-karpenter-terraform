@@ -1,0 +1,49 @@
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: repair
+  labels:
+    app.kubernetes.io/part-of: eks-karpenter-terraform
+spec:
+  template:
+    metadata:
+      labels:
+        scenario: repair
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: default
+      taints:
+        - key: scenario
+          value: repair
+          effect: NoSchedule
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64", "arm64"]
+        # A Spot interruption could remove the broken node before node repair acts
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+        - key: karpenter.k8s.aws/instance-category
+          operator: In
+          values: ["c", "m"]
+        - key: karpenter.k8s.aws/instance-generation
+          operator: Gt
+          values: ["5"]
+        - key: karpenter.k8s.aws/instance-cpu
+          operator: In
+          values: ["2"]
+      # Bounds the drain of a node whose kubelet no longer responds
+      terminationGracePeriod: 15m
+  limits:
+    cpu: "16"
+  # Consolidation is off, so only node repair removes the unhealthy node.
+  # Repair is limited to one node at a time by a budget for the Unhealthy reason.
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: Never
+    budgets:
+      - nodes: "1"
+        reasons: ["Unhealthy"]

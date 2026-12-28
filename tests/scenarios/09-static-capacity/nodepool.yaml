@@ -1,0 +1,42 @@
+# Alpha feature (StaticCapacity feature gate). A static NodePool keeps a fixed number of nodes
+# regardless of pod demand. It cannot switch back to dynamic mode once replicas is set.
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: static
+  labels:
+    app.kubernetes.io/part-of: eks-karpenter-terraform
+spec:
+  replicas: 2
+  template:
+    metadata:
+      labels:
+        scenario: static
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: default
+      taints:
+        - key: scenario
+          value: static
+          effect: NoSchedule
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64", "arm64"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+        - key: karpenter.k8s.aws/instance-category
+          operator: In
+          values: ["c", "m"]
+        - key: karpenter.k8s.aws/instance-generation
+          operator: Gt
+          values: ["5"]
+        - key: karpenter.k8s.aws/instance-cpu
+          operator: In
+          values: ["2"]
+  # Static NodePools accept only the nodes limit
+  limits:
+    nodes: "4"

@@ -1,0 +1,16 @@
+# Alpha API (NodeOverlay feature gate). The overlay changes only the price that Karpenter uses
+# for scheduling decisions, not the AWS bill. It applies to every NodePool while it exists.
+apiVersion: karpenter.sh/v1alpha1
+kind: NodeOverlay
+metadata:
+  name: prefer-m7i
+spec:
+  weight: 10
+  requirements:
+    - key: karpenter.k8s.aws/instance-family
+      operator: In
+      values: ["m7i"]
+    - key: karpenter.sh/capacity-type
+      operator: In
+      values: ["on-demand"]
+  priceAdjustment: "-60%"

@@ -1,0 +1,51 @@
+# Alpha API (CapacityBuffer feature gate). Karpenter v1.16.0 serves autoscaling.x-k8s.io/v1beta1.
+apiVersion: v1
+kind: PodTemplate
+metadata:
+  name: buffer-chunk
+  namespace: karpenter-tests
+template:
+  metadata:
+    labels:
+      app: buffer-chunk
+  spec:
+    nodeSelector:
+      scenario: buffer
+    tolerations:
+      - key: scenario
+        operator: Equal
+        value: buffer
+        effect: NoSchedule
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65532
+      runAsGroup: 65532
+      seccompProfile:
+        type: RuntimeDefault
+    containers:
+      - name: pause
+        image: public.ecr.aws/eks-distro/kubernetes/pause:3.10
+        resources:
+          requests:
+            cpu: "1"
+            memory: 1Gi
+          limits:
+            memory: 1Gi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+---
+apiVersion: autoscaling.x-k8s.io/v1beta1
+kind: CapacityBuffer
+metadata:
+  name: buffer
+  namespace: karpenter-tests
+spec:
+  provisioningStrategy: buffer.x-k8s.io/active-capacity
+  podTemplateRef:
+    name: buffer-chunk
+  replicas: 3
+  limits:
+    cpu: "4"

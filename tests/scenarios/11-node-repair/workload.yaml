@@ -1,0 +1,54 @@
+# One pod per node. The scenario breaks one of the three nodes, and a single unhealthy
+# node never trips the 20% repair threshold because it rounds up to a whole node
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: repair-app
+  namespace: karpenter-tests
+  labels:
+    app: repair-app
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: repair-app
+  template:
+    metadata:
+      labels:
+        app: repair-app
+    spec:
+      terminationGracePeriodSeconds: 0
+      nodeSelector:
+        scenario: repair
+      tolerations:
+        - key: scenario
+          operator: Equal
+          value: repair
+          effect: NoSchedule
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: repair-app
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pause
+          image: public.ecr.aws/eks-distro/kubernetes/pause:3.10
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

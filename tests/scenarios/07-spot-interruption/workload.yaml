@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: interruption-app
+  namespace: karpenter-tests
+  labels:
+    app: interruption-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: interruption-app
+  template:
+    metadata:
+      labels:
+        app: interruption-app
+    spec:
+      terminationGracePeriodSeconds: 10
+      nodeSelector:
+        scenario: spot-interruption
+      tolerations:
+        - key: scenario
+          operator: Equal
+          value: spot-interruption
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pause
+          image: public.ecr.aws/eks-distro/kubernetes/pause:3.10
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

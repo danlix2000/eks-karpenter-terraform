@@ -1,0 +1,57 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: expiring-app
+  namespace: karpenter-tests
+  labels:
+    app: expiring-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: expiring-app
+  template:
+    metadata:
+      labels:
+        app: expiring-app
+    spec:
+      terminationGracePeriodSeconds: 30
+      nodeSelector:
+        scenario: expiring
+      tolerations:
+        - key: scenario
+          operator: Equal
+          value: expiring
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pause
+          image: public.ecr.aws/eks-distro/kubernetes/pause:3.10
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+# Blocks every eviction, so only terminationGracePeriod can finish the drain
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: expiring-app
+  namespace: karpenter-tests
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: expiring-app
