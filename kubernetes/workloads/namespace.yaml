@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: karpenter-tests
+  labels:
+    app.kubernetes.io/part-of: eks-karpenter-terraform
+    pod-security.kubernetes.io/enforce: restricted
