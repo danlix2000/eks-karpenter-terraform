@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stand-in for curl. Answers the public IP lookup with a documentation address.
+printf 'curl %s\n' "$*" >>"${STUB_DATA}/calls.log"
+printf '192.0.2.10\n'

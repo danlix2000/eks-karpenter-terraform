@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Stand-in for kubectl. Logs the call and replays prepared objects. A call that does not name both the
+# kubeconfig and the context is logged as unscoped and fails. A file with the suffix .then holds
+# commands that run after the call.
+set -euo pipefail
+
+if [[ "$*" == "version --client"* ]]; then
+  printf '{"clientVersion": {"gitVersion": "v1.36.0"}}\n'
+  exit 0
+fi
+
+kubeconfig=""
+context=""
+words=()
+for argument in "$@"; do
+  case "${previous:-}" in
+    --kubeconfig) kubeconfig="${argument}" ;;
+    --context) context="${argument}" ;;
+    *) [[ "${argument}" == --kubeconfig || "${argument}" == --context ]] || words+=("${argument}") ;;
+  esac
+  previous="${argument}"
+done
+
+if [[ -z "${kubeconfig}" || -z "${context}" ]]; then
+  printf 'unscoped kubectl %s\n' "$*" >>"${STUB_DATA}/calls.log"
+  exit 1
+fi
+printf 'kubectl [%s %s] %s\n' "${kubeconfig#"${SANDBOX}/"}" "${context}" "${words[*]}" >>"${STUB_DATA}/calls.log"
+
+prepared="${STUB_DATA}/kubectl/${words[0]}.${words[1]:-}"
+if [[ -f "${prepared}.err" ]]; then
+  cat "${prepared}.err" >&2
+  exit 1
+fi
+if [[ -f "${prepared}.then" ]]; then
+  # shellcheck source=/dev/null
+  source "${prepared}.then"
+fi
+case "${words[0]} ${words[1]:-}" in
+  "config view") sed -n 's/^ *server: //p' "${kubeconfig}" ;;
+  "get crd") printf 'customresourcedefinition.apiextensions.k8s.io/%s\n' "${words[2]}" ;;
+  get\ *) [[ ! -f "${prepared}.out" ]] || cat "${prepared}.out" ;;
+esac

@@ -8,8 +8,8 @@ TF := terraform -chdir=terraform
 TRIVY_SKIP_DIRS := terraform/.terraform/modules/*/examples
 CONFIRM_OPTION = $(if $(CONFIRM),--confirm $(CONFIRM))
 
-.PHONY: help bootstrap preflight fmt validate lint init plan apply kubeconfig karpenter test test-cleanup \
-	test-list destroy-preview destroy verify-clean delete-state clean
+.PHONY: help bootstrap preflight fmt validate lint test-guards test-terraform init plan apply kubeconfig \
+	karpenter test test-cleanup test-list destroy-preview destroy verify-clean delete-state clean
 
 help: ## List the available targets
 	@printf 'Usage: make <target> [SCENARIO=<name>] [CONFIRM=<account>/<region>/<cluster>]\n\n'
@@ -34,8 +34,14 @@ lint: validate ## Run all local checks: fmt, tflint, trivy, checkov, shellcheck 
 	tflint --chdir=terraform --config="$(CURDIR)/.tflint.hcl"
 	trivy config --quiet --exit-code 1 --skip-dirs '$(TRIVY_SKIP_DIRS)' --skip-files 'terraform/tfplan*' terraform
 	LOG_LEVEL=ERROR checkov --directory terraform --framework terraform --quiet --compact
-	shellcheck -x scripts/*.sh tests/lib.sh tests/scenarios/*/run.sh
+	shellcheck -x scripts/*.sh tests/lib.sh tests/scenarios/*/run.sh tests/guards/*.sh tests/guards/stubs/*
 	./scripts/validate-manifests.sh
+
+test-guards: ## Test the safety guards offline with stubbed AWS, Kubernetes and Terraform commands
+	./tests/guards/run.sh
+
+test-terraform: validate ## Test the Terraform module offline with mocked providers
+	$(TF) test
 
 init: ## Initialise Terraform with the state of the deployment in config.env
 	./scripts/init.sh
