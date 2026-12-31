@@ -9,7 +9,7 @@ TRIVY_SKIP_DIRS := terraform/.terraform/modules/*/examples
 CONFIRM_OPTION = $(if $(CONFIRM),--confirm $(CONFIRM))
 
 .PHONY: help bootstrap preflight fmt validate lint init plan apply kubeconfig karpenter test test-cleanup \
-	test-list destroy-preview destroy verify-clean clean
+	test-list destroy-preview destroy verify-clean delete-state clean
 
 help: ## List the available targets
 	@printf 'Usage: make <target> [SCENARIO=<name>] [CONFIRM=<account>/<region>/<cluster>]\n\n'
@@ -71,6 +71,9 @@ destroy: ## Delete workloads and Karpenter nodes, then destroy all Terraform res
 
 verify-clean: ## Confirm that no resources of the deployment remain (read-only)
 	./scripts/verify-clean.sh
+
+delete-state: ## Back up and delete the Terraform state of a destroyed deployment
+	./scripts/delete-state.sh $(CONFIRM_OPTION)
 
 clean: ## Remove local generated files: rendered manifests, schemas and saved plans
 	rm -rf .rendered .schemas terraform/tfplan terraform/tfplan.record terraform/tfplan.destroy
