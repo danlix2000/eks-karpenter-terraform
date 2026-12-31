@@ -1,512 +1,239 @@
 <p align="center">
-  <img src="docs/images/karpenter-wordmark.png" alt="Karpenter" width="400">
+  <img src="docs/images/technologies.png" alt="Amazon EKS, Karpenter, Terraform, Kubernetes, Helm and GitHub Actions">
 </p>
 
-<h1 align="center">EKS Karpenter Terraform</h1>
+<h1 align="center">Amazon EKS Autoscaling with Karpenter and Terraform</h1>
 
 <p align="center">
   <a href="https://github.com/danlix2000/eks-karpenter-terraform/actions/workflows/ci.yaml"><img src="https://github.com/danlix2000/eks-karpenter-terraform/actions/workflows/ci.yaml/badge.svg" alt="CI"></a>
-  <a href="https://developer.hashicorp.com/terraform"><img src="https://img.shields.io/badge/Terraform-%3E%3D%201.10-7B42BC?logo=terraform&amp;logoColor=white" alt="Terraform"></a>
-  <a href="https://karpenter.sh"><img src="https://img.shields.io/badge/Karpenter-v1.16.0-2E7D32" alt="Karpenter"></a>
-  <a href="https://docs.aws.amazon.com/eks/"><img src="https://img.shields.io/badge/Amazon%20EKS-1.37-FF9900" alt="Amazon EKS"></a>
+  <a href="https://docs.aws.amazon.com/eks/"><img src="https://img.shields.io/badge/Amazon%20EKS-1.37-FF9900" alt="Amazon EKS 1.37"></a>
+  <a href="https://karpenter.sh"><img src="https://img.shields.io/badge/Karpenter-v1.16.0-5C61AE" alt="Karpenter v1.16.0"></a>
+  <a href="https://developer.hashicorp.com/terraform"><img src="https://img.shields.io/badge/Terraform-%3E%3D%201.10-7B42BC" alt="Terraform 1.10 or later"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/Licence-MIT-blue" alt="Licence: MIT"></a>
 </p>
 
-**A hands-on test lab for [Karpenter](https://karpenter.sh) v1.16 on Amazon EKS.** Terraform builds the cluster, Karpenter supplies all workload capacity, and eleven scripted scenarios test its features one at a time: provisioning, Spot and Graviton, consolidation, disruption budgets, drift, expiration, Spot interruption handling, and the alpha features CapacityBuffer, static capacity, NodeOverlay and node repair. Each scenario measures what Karpenter does, checks the result and records the output. All eleven passed on AWS ([Karpenter features tested](#karpenter-features-tested)), and the environment was destroyed afterwards so that nothing billable was left running.
+**A reference implementation of dynamic Kubernetes node provisioning and intelligent workload capacity management on Amazon EKS using Karpenter and Terraform.** The project demonstrates automated AWS infrastructure provisioning, flexible instance selection, Spot and On-Demand capacity management, Graviton workloads, node consolidation, disruption management and automated node lifecycle operations.
 
-This is the 2026 rebuild of [EKS_Karpenter_Terraform](https://github.com/danlix2000/EKS_Karpenter_Terraform), first written in 2022 for Karpenter v0.6.
+Eleven scenarios validated on AWS demonstrate Karpenter's provisioning, scaling, workload scheduling and resilience capabilities.
 
 ## Contents
 
-- [Karpenter features tested](#karpenter-features-tested)
-- [Karpenter in production](#karpenter-in-production)
-- [What changed since 2022](#what-changed-since-2022)
+- [Objectives](#objectives)
 - [Architecture](#architecture)
-- [Prerequisites](#prerequisites)
-- [Quick start](#quick-start)
-- [Step-by-step deployment](#step-by-step-deployment)
-- [Destroy the environment](#destroy-the-environment)
-- [Security](#security)
-- [Project structure](#project-structure)
+- [Technology stack](#technology-stack)
+- [Infrastructure design](#infrastructure-design)
+- [Karpenter capabilities](#karpenter-capabilities)
+- [Validated test results](#validated-test-results)
+- [Getting started](#getting-started)
+- [Repository structure](#repository-structure)
 - [Documentation](#documentation)
+- [Cleanup](#cleanup)
+- [Production considerations](#production-considerations)
 - [Licence](#licence)
 
-## Karpenter features tested
+## Objectives
 
-Each feature has a test scenario in [tests/scenarios/](tests/scenarios/). The steps, expected results and the output of every scenario are in [docs/testing.md](docs/testing.md), and [docs/karpenter-features.md](docs/karpenter-features.md) explains how each feature is configured. The scenarios ran with Karpenter v1.16.0 and Kubernetes 1.37 in us-east-1.
-
-| # | Feature | What the scenario tests | Recorded result |
-|---|---|---|---|
-| [01](docs/testing.md#01-provisioning) | Provisioning | Pending pods trigger right-sized nodes, and the time until they run is measured | 10 pending pods ran on one new `c7g.4xlarge` Spot node 44 seconds after the scale-up |
-| [02](docs/testing.md#02-spot-and-graviton) | Spot and Graviton | Spot is preferred with on-demand fallback, one NodePool serves amd64 and arm64 | arm64, amd64 and on-demand pods were placed by their node selectors and all ran after 51 seconds |
-| [03](docs/testing.md#03-consolidation) | Consolidation (Spot-to-Spot is alpha) | Empty and underutilised nodes are removed or replaced with cheaper ones | A `c7g.4xlarge` was replaced with a cheaper `c6a.xlarge` (Spot-to-Spot) 82 seconds after the scale-down |
-| [04](docs/testing.md#04-disruption-budgets) | Disruption budgets | Budgets cap concurrent disruption, `karpenter.sh/do-not-disrupt` blocks voluntary disruption | A scheduled budget held all drift, then five nodes were replaced one at a time in 292 seconds. The `do-not-disrupt` node was not touched |
-| [05](docs/testing.md#05-drift) | Drift | Changing the AMI alias replaces nodes within budget limits | Changing the AMI alias to `al2023@v20261220` replaced the nodes one at a time in 179 seconds |
-| [06](docs/testing.md#06-expiration) | Expiration | `expireAfter` replaces nodes at end of life, `terminationGracePeriod` bounds drain time | The node expired after 600 seconds, and `terminationGracePeriod` ended its drain 301 seconds later, despite a blocking PodDisruptionBudget |
-| [07](docs/testing.md#07-spot-interruption) | Spot interruption | An FIS interruption is handled through SQS: cordon, drain and replace before EC2 reclaims the instance | Karpenter handled the FIS interruption 13 seconds after the experiment started, and the pods ran on a replacement Spot node after 69 seconds |
-| [08](docs/testing.md#08-capacitybuffer-alpha) | CapacityBuffer (alpha) | Spare capacity is kept ready and refilled after workloads consume it | Pods started on the three buffer nodes 12 seconds after the scale-up, without an instance launch, and the buffer was refilled with three new nodes 57 seconds after the scale-up |
-| [09](docs/testing.md#09-static-capacity-alpha) | Static capacity (alpha) | A NodePool with `replicas` keeps a fixed node count and scales with `kubectl scale` | The NodePool kept two empty nodes, `kubectl scale` added a node in 44 seconds, and `limits.nodes` stopped a scale to five replicas at four nodes |
-| [10](docs/testing.md#10-nodeoverlay-alpha) | NodeOverlay (alpha) | A price overlay changes which instance types Karpenter selects | Lowering the simulated price of `m7i` by 60% made consolidation move the pod from a `c6a.large` to an `m7i.large` within 86 seconds |
-| [11](docs/testing.md#11-node-repair-alpha) | Node repair (alpha) | An unhealthy node is replaced after its toleration period | A node whose kubelet was stopped was repaired 30 minutes and 1 second after `Ready` turned `Unknown`, and removed 31 seconds later |
-
-Alpha features are enabled through Karpenter feature gates for this demonstration only. Their APIs can change between minor releases and they are not recommended for production clusters.
-
-The deployment created 99 Terraform resources in about 17 minutes, including 11 minutes for the EKS cluster, and the smoke test pod ran on a new Graviton Spot node 43 seconds after the scale-up ([docs/deployment.md](docs/deployment.md)). The teardown took 16 minutes, and `make verify-clean` passed all 18 checks ([docs/cleanup.md](docs/cleanup.md)).
-
-### Example output
-
-Scenario 01 scales a Deployment to 10 pending pods. Its output shows the measured values as `RESULT` lines, the node Karpenter chose, the checks and the Karpenter log.
-
-```text
-== Scale inflate to 10 replicas
-deployment.apps/inflate scaled
-RESULT pending_to_first_nodeclaim_seconds=2
-RESULT pending_to_all_pods_running_seconds=44
-
-== Result
-NAME                         STATUS   INSTANCE-TYPE   CAPACITY-TYPE   ARCH    ZONE
-ip-10-0-46-17.ec2.internal   Ready    c7g.4xlarge     spot            arm64   us-east-1c
-RESULT nodeclaims=1
-RESULT instance_types=c7g.4xlarge x1
-RESULT capacity_types=spot x1
-RESULT architectures=arm64 x1
-PASS all 10 pods are running
-PASS all pods run on nodes from NodePool general
-
-== Karpenter log
-INFO computed new nodeclaim(s) to fit pod(s)
-INFO found provisionable pod(s)
-INFO created nodeclaim nodepool=general nodeclaim=general-dbpd6
-INFO launched nodeclaim nodeclaim=general-dbpd6 instance-type=c7g.4xlarge
-INFO registered nodeclaim nodeclaim=general-dbpd6 node=ip-10-0-46-17.ec2.internal
-INFO initialized nodeclaim nodeclaim=general-dbpd6 node=ip-10-0-46-17.ec2.internal
-```
-
-### Screenshots
-
-Scenario 11 in the EKS console, 18 minutes after the kubelet was stopped on one node. The Compute tab counts one node health issue: the broken node reports `Unknown`, and the fourth `repair` node runs the pod that Kubernetes evicted from it.
-
-![EKS console Compute tab during scenario 11: one repair node reports Unknown, three repair nodes and two system nodes are Ready](docs/images/11-node-repair-nodes.png)
-
-The events of the broken node show Karpenter recording `Ready` and the pressure conditions changing to `Unknown` with the reason `NodeStatusUnknown`, which the repair policy acts on after 30 minutes. The `InvalidDiskCapacity` warning at kubelet start is a harmless startup message that also appears on healthy nodes.
-
-![Events of the broken node in the EKS console: Ready and the pressure conditions change to Unknown with the reason NodeStatusUnknown](docs/images/11-node-repair-events.png)
-
-## Karpenter in production
-
-The tests show the behaviour that makes Karpenter a good fit for production clusters:
-
-- **Fast, right-sized scale-up:** Karpenter launches instances that match the pending pods through the EC2 Fleet API, with no node groups to size in advance. Ten pods ran on one new node 44 seconds after the scale-up.
-- **Fewer node groups:** one NodePool serves amd64 and arm64, Spot and on-demand, across many instance families.
-- **Efficient compute:** Spot-first capacity, Graviton and consolidation keep the cluster close to what the workloads request. A 16-vCPU node was replaced with a 4-vCPU node 82 seconds after the scale-down.
-- **Safe node updates:** drift rolls out a new AMI within disruption budgets, scheduled budgets block disruption in maintenance windows, and `karpenter.sh/do-not-disrupt` protects critical pods.
-- **Bounded node lifetime:** `expireAfter` and `terminationGracePeriod` guarantee that nodes are retired on schedule for patching, even when a PodDisruptionBudget blocks the drain.
-- **Spot resilience:** interruption warnings arrive through SQS, and the pods ran on a replacement node 69 seconds after the FIS experiment started, within the two-minute warning.
-
-[docs/production.md](docs/production.md) maps each result to a production need and lists the recommended baseline, the workload requirements, day-2 operations and the changes from this demonstration for a long-running cluster.
-
-## What changed since 2022
-
-| Area | 2022 version | This version |
-|---|---|---|
-| Karpenter | v0.6.3 | v1.16.0 |
-| Karpenter API | `v1alpha5` Provisioner | `karpenter.sh/v1` NodePool and `karpenter.k8s.aws/v1` EC2NodeClass |
-| Kubernetes | 1.22 | 1.37 |
-| EKS module | `terraform-aws-modules/eks` below v18 | v21 with the `karpenter` submodule |
-| Controller credentials | IRSA | EKS Pod Identity |
-| Cluster access | `aws-auth` ConfigMap | EKS access entries |
-| Node access | SSH key pair | SSM Session Manager |
-| Interruption handling | None | SQS queue fed by EventBridge rules |
-| Capacity | On-demand only | Spot first with on-demand fallback, amd64 and arm64 (Graviton) |
-| Scale-down | `ttlSecondsAfterEmpty` | Consolidation, disruption budgets, drift and expiration |
-| Terraform state | Terraform Cloud with static access keys | S3 backend with native locking and short-lived AWS credentials |
-| Quality gates | None | `terraform validate`, TFLint, Trivy, Checkov, kubeconform and ShellCheck in CI |
-| Teardown | `terraform destroy` | Ordered teardown with verification that no resources remain |
+- **Match capacity to demand.** Karpenter launches nodes that fit the waiting pods and removes nodes that are no longer needed. No workload node group has to be sized in advance.
+- **Use Amazon EC2 flexibly.** One NodePool covers Spot and On-Demand capacity, Graviton and AMD64 processors, and many instance families.
+- **Control the node lifecycle.** Consolidation, AMI updates, expiration and interruptions follow defined rules with known effects on the workloads.
+- **Protect shared AWS accounts.** Every command verifies the account, the region, the Terraform state and the cluster before it changes anything.
+- **Measure the behaviour.** Each capability has a repeatable scenario with checks and recorded results.
 
 ## Architecture
 
-![Architecture diagram: Karpenter runs on the system node group, watches the EKS control plane for pending pods, launches Spot and on-demand nodes through the EC2 Fleet API and reads the interruption events that EventBridge forwards to SQS](docs/images/architecture.png)
+![Architecture: Terraform state in Amazon S3, the EKS control plane, a VPC with a system node group that runs Karpenter, workload nodes launched through Amazon EC2 Fleet, and interruption events delivered through Amazon EventBridge and Amazon SQS](docs/images/architecture.png)
 
-- **Network:** a VPC across three Availability Zones. Private subnets hold the nodes, public subnets hold the NAT gateway and load balancers, and intra subnets hold the EKS control plane network interfaces.
-- **Control plane:** EKS 1.37 with authentication mode `API`, control plane logging and envelope encryption of Kubernetes secrets with KMS.
-- **System node group:** two Graviton `t4g.medium` nodes, tainted `CriticalAddonsOnly`, run Karpenter and CoreDNS. Karpenter never manages the nodes it runs on.
-- **Karpenter:** installed in `kube-system` from the `karpenter-crd` and `karpenter` Helm charts. It authenticates with EKS Pod Identity and receives EC2 interruption, rebalance, state change and health events through SQS.
-- **Workload nodes:** launched only by Karpenter, from AL2023 AMIs pinned by alias, with IMDSv2 enforced and encrypted gp3 volumes.
+A managed node group with two small Graviton instances runs the Karpenter controller and CoreDNS. Karpenter launches all other nodes directly through Amazon EC2 Fleet. These nodes belong to no Auto Scaling group and are not part of the Terraform state. The [architecture guide](docs/architecture.md) explains the components, the network, the IAM roles and the design decisions.
 
-Design decisions and trade-offs are explained in [docs/architecture.md](docs/architecture.md).
+> [!IMPORTANT]
+> One NAT gateway serves all three Availability Zones, and the public Kubernetes API endpoint accepts a single IP address. These choices suit a small environment with one operator. Review the [production considerations](#production-considerations) before you reuse the design.
 
-### Why self-managed Karpenter
+## Technology stack
 
-EKS Auto Mode builds on Karpenter, with AWS running the autoscaling and other core components for you. This project installs Karpenter directly to show and test the parts that Auto Mode manages.
-
-| <img src="docs/images/amazon-eks.png" alt="Amazon EKS" height="40"><br>EKS Auto Mode | <img src="docs/images/karpenter-logo.png" alt="Karpenter" height="40"><br>Self-managed Karpenter (this project) |
+| Responsibility | Technologies |
 |---|---|
-| AWS runs Karpenter-based autoscaling outside the cluster and keeps it up to date | The controller runs in the cluster, installed with Helm at a version you choose |
-| AWS decides which Karpenter features and settings are available | Any feature gate can be enabled, including the alpha features tested in scenarios 08 to 11 |
-| Nodes use AWS-managed Bottlerocket AMIs, with no SSH or SSM access | The EC2NodeClass selects the AMI. This project pins AL2023 and reaches nodes through SSM |
-| Nodes are replaced after at most 21 days | Node lifetime is set by `expireAfter`, 168 hours in this project |
-| Networking, load balancing, cluster DNS and block storage are core components managed by AWS | IAM, Pod Identity, the interruption queue and the cluster add-ons are created with Terraform |
+| Container platform | Amazon EKS, managed node group, EKS add-ons |
+| Node provisioning | Karpenter, Amazon EC2 Fleet, Amazon Linux 2023 |
+| Infrastructure as code | Terraform, Helm, `terraform-aws-modules` for Amazon EKS and Amazon VPC |
+| Identity and encryption | AWS IAM, EKS Pod Identity, EKS access entries, AWS KMS |
+| Interruption events and fault injection | Amazon EventBridge, Amazon SQS, AWS FIS |
+| Terraform state | Amazon S3 with native state locking |
+| Logs and node access | Amazon CloudWatch Logs, AWS Systems Manager |
+| Workflow automation | GNU Make, Bash, AWS CLI, `kubectl` |
+| Continuous integration | GitHub Actions, TFLint, Trivy, Checkov, Gitleaks, ShellCheck, kubeconform |
 
-Auto Mode suits teams that want AWS to operate the compute layer. Self-managed Karpenter suits teams that need control over its version, features and node configuration.
+## Infrastructure design
 
-## Prerequisites
+| Area | Design |
+|---|---|
+| Network | VPC with private, public and intra subnets in three Availability Zones, one NAT gateway and VPC flow logs |
+| Control plane | Kubernetes 1.37, private endpoint for the nodes, restricted public endpoint for the operator, KMS encryption of Kubernetes secrets, all five log types |
+| Access | EKS access entries for the cluster, AWS Systems Manager for the nodes. No `aws-auth` ConfigMap and no SSH keys |
+| System nodes | Two `t4g.medium` instances with the taint `CriticalAddonsOnly` for Karpenter and CoreDNS |
+| Workload nodes | Launched only by Karpenter, with a pinned AL2023 release, IMDSv2 and encrypted volumes |
+| Karpenter permissions | EKS Pod Identity with a policy that is limited to the resources of this cluster |
+| Terraform state | Versioned, encrypted and reachable only over TLS, with a separate key for each region and cluster |
 
-**AWS**
+Terraform creates the AWS resources and installs the Karpenter controller. The EC2NodeClass and the NodePool follow in a separate step, because they need the CRDs of the controller.
 
-- An AWS account, ideally a sandbox account, with permissions to create S3, VPC, EKS, IAM, EC2, KMS, SQS, EventBridge, CloudWatch Logs and FIS resources, and to run SSM commands.
-- The EC2 Spot service-linked role. [Step 4](#4-create-the-ec2-spot-service-linked-role) creates it in accounts that have never used Spot.
-- An AWS CLI profile named `karpenter`. Any credential source works. Temporary credentials from `aws login` or IAM Identity Center are recommended over access keys.
+![Workflow of provisioning and cleanup: state bucket, initialisation, saved plan, verified apply, Karpenter resources and scenarios, followed by the ordered removal of nodes and infrastructure](docs/images/terraform-workflow.png)
 
-**Tools**
+Several deployments and unrelated projects can share an AWS account. The scripts therefore read their target from `config.env`, verify the ownership of the state, the cluster and the plan, and stop when a check fails or cannot be completed. The [operations guide](docs/operations.md#safeguards) lists all safeguards.
 
-| Tool | Minimum version | Tested with |
+## Karpenter capabilities
+
+### Provisioning
+
+![Node provisioning workflow: unschedulable pods, scheduling simulation, NodeClaim, Amazon EC2 Fleet, new node and running pods](docs/images/provisioning-workflow.png)
+
+- **Dynamic NodePools** have no node count. Karpenter creates a NodeClaim, and with it an instance, when pods do not fit on the existing nodes.
+- **Instance selection** follows the resource requests and scheduling rules of the pods. Every launch request contains at least five instance families, which increases the chance of available capacity.
+- **Spot and On-Demand** capacity share one NodePool. Karpenter prefers Spot where the pod allows it, and a pod can require On-Demand.
+- **Graviton and AMD64** workloads share one NodePool and one EC2NodeClass. Karpenter launches the architecture that the pod selects.
+
+### Node lifecycle and disruption
+
+![Voluntary disruption waits for pod protections, budgets and replacement nodes, while forceful disruption starts to drain the node at once](docs/images/disruption-lifecycle.png)
+
+| Capability | Behaviour | Class |
 |---|---|---|
-| Terraform | 1.10 | 1.17.3 |
-| AWS CLI | 2.x, 2.32 for `aws login` | 2.34.29 |
-| kubectl | 1.36 | 1.37.1 |
-| GNU Make | 4.x | 4.3 |
-| jq | 1.6 | 1.6 |
-| envsubst (GNU gettext) | 0.21 | 0.21 |
-| curl | Any | 7.81 |
+| Consolidation | Removes empty nodes and moves pods to less or lower-priced capacity | Voluntary |
+| Drift | Replaces nodes after a change to the AMI or the node configuration | Voluntary |
+| Node repair (alpha) | Replaces nodes that stay unhealthy | Voluntary |
+| Expiration | Drains nodes that have reached their maximum age | Forceful |
+| Interruption handling | Drains nodes after a Spot interruption warning or an AWS Health event | Forceful |
 
-Optional:
+Disruption budgets limit how many nodes are disrupted voluntarily at the same time. Neither they nor PodDisruptionBudgets nor the annotation `karpenter.sh/do-not-disrupt` protect a pod from every event. The [configuration guide](docs/karpenter-configuration.md#disruption) explains which protection applies in which case.
 
-- `make lint` needs TFLint, Trivy, Checkov, ShellCheck and kubeconform, plus Helm and yq to generate the Karpenter schemas for kubeconform.
-- pre-commit runs the formatting, Terraform and ShellCheck checks before each commit.
-- [eks-node-viewer](https://github.com/awslabs/eks-node-viewer) gives a live view of the nodes during tests.
+### Experimental features
 
-## Quick start
+Five alpha features are enabled for their scenarios: Spot-to-Spot consolidation, CapacityBuffer, static NodePools, NodeOverlay and node repair. Their API and behaviour can change in every minor release. They need a separate [evaluation](docs/production.md#experimental-features) before production use.
 
-For readers who already have the prerequisites in place:
+### Self-managed Karpenter and EKS Auto Mode
+
+EKS Auto Mode also uses Karpenter, but AWS operates it as part of the service. This implementation installs Karpenter itself to control its version, features and node configuration.
+
+| Aspect | <img src="docs/images/amazon-eks.png" alt="" height="36"><br>EKS Auto Mode | <img src="docs/images/karpenter-logo.png" alt="" height="36"><br>Self-managed Karpenter |
+|---|---|---|
+| Controller | Operated and updated by AWS outside the cluster | Runs in the cluster, in a version that you select and upgrade |
+| Features | Selected by AWS | All features of the installed version, including alpha feature gates |
+| Node image | Bottlerocket, selected by AWS | Selected in the EC2NodeClass, here a pinned AL2023 release |
+| Node access | No SSH and no Systems Manager | AWS Systems Manager |
+| Node lifetime | 21 days at most | Defined by `expireAfter`, here 168 hours |
+| Other components | Pod networking, load balancing, block storage and Pod Identity are included | EKS add-ons, IAM roles and the interruption queue are managed with Terraform |
+
+EKS Auto Mode suits teams that want AWS to operate the nodes and their core components. Self-managed Karpenter suits teams that need this control and accept the additional operation.
+
+## Validated test results
+
+All eleven scenarios passed on a real EKS cluster with Karpenter v1.16.0 and Kubernetes 1.37 in us-east-1:
+
+| Scenario | Recorded result |
+|---|---|
+| [01 Provisioning](docs/testing.md#01-provisioning) | Ten pods ran on one new node 44 seconds after the scale-up |
+| [02 Spot and Graviton](docs/testing.md#02-spot-and-graviton) | arm64, amd64 and On-Demand pods ran on matching nodes after 51 seconds |
+| [03 Consolidation](docs/testing.md#03-consolidation) | A node with 16 vCPUs was replaced by one with 4 vCPUs, starting 82 seconds after the scale-down |
+| [04 Disruption budgets](docs/testing.md#04-disruption-budgets) | A scheduled budget held all disruption, then five nodes were replaced one at a time in 292 seconds |
+| [05 Drift](docs/testing.md#05-drift) | A new AMI reached three nodes, one at a time, in 179 seconds |
+| [06 Expiration](docs/testing.md#06-expiration) | A node expired after 600 seconds and was removed 301 seconds later, in spite of a blocking PodDisruptionBudget |
+| [07 Spot interruption](docs/testing.md#07-spot-interruption) | The pods ran on a replacement node 53 seconds after Karpenter handled the warning |
+| [08 CapacityBuffer](docs/testing.md#08-capacitybuffer-alpha) (alpha) | New pods ran on spare nodes after 12 seconds, and Karpenter refilled the buffer |
+| [09 Static capacity](docs/testing.md#09-static-capacity-alpha) (alpha) | A third node was ready 44 seconds after the scale-up, and the limit stopped the pool at four nodes |
+| [10 NodeOverlay](docs/testing.md#10-nodeoverlay-alpha) (alpha) | A changed price assumption moved a pod from `c6a.large` to `m7i.large` within 86 seconds |
+| [11 Node repair](docs/testing.md#11-node-repair-alpha) (alpha) | A failed node was repaired after the toleration of 30 minutes and removed 31 seconds later |
+
+Terraform created 99 resources, and a second plan showed no changes. The teardown destroyed all of them, and all 18 checks for remaining resources passed.
+
+> [!NOTE]
+> These values come from one recorded run per scenario. They are observations and not service levels. The safeguards of the scripts and the separate state keys were added after these runs and have been validated [offline](docs/testing.md#offline-validation) only. The [testing guide](docs/testing.md) contains the steps, the output and the conditions that have not been tested.
+
+## Getting started
+
+The deployment needs Linux, an AWS account and the tools listed in the [implementation guide](docs/implementation-guide.md#1-prerequisites). It creates billable AWS resources.
 
 ```bash
 git clone https://github.com/danlix2000/eks-karpenter-terraform.git
 cd eks-karpenter-terraform
+cp config.env.example config.env
+```
+
+Set `AWS_ACCOUNT_ID` in `config.env` and sign in with the AWS CLI profile named there. Then create the deployment and run the first scenario:
+
+```bash
 make bootstrap
 make preflight
 make init
 make plan
 make apply
-make kubeconfig
 make karpenter
 make test SCENARIO=01-provisioning
-make destroy
-make verify-clean
 ```
 
-## Step-by-step deployment
+Review the plan before you apply it. The [implementation guide](docs/implementation-guide.md) describes every step, the expected results and all scenarios.
 
-Deployment, tests and teardown run through the Makefile, and [docs/scripts.md](docs/scripts.md) explains what each script behind the targets does. The Makefile uses `AWS_PROFILE=karpenter`, `AWS_REGION=us-east-1` and `CLUSTER_NAME=eks-karpenter-demo` by default. Any of them can be overridden on the command line, for example `make plan CLUSTER_NAME=karpenter-lab`.
-
-### 1. Clone the repository
+The tests of the safeguards and of the Terraform module need neither an AWS account nor a cluster:
 
 ```bash
-git clone https://github.com/danlix2000/eks-karpenter-terraform.git
-cd eks-karpenter-terraform
+make test-guards
+make test-terraform
 ```
 
-### 2. Configure the AWS profile
+## Repository structure
 
-With your AWS Management Console credentials (temporary credentials, refreshed automatically):
-
-```bash
-aws login --profile karpenter
-```
-
-Or with IAM Identity Center:
-
-```bash
-aws configure sso --profile karpenter
-aws sso login --profile karpenter
-```
-
-Confirm that the profile points at the intended account:
-
-```bash
-aws sts get-caller-identity --profile karpenter
-```
-
-An `aws login` session lasts up to 12 hours, and a full deploy, test and destroy session of this project takes about 2 hours 30 minutes. Sign in again before you start if the current session is more than 9 hours old.
-
-### 3. Bootstrap the Terraform state backend
-
-The state bucket is deliberately kept outside this Terraform code. This is the recommended practice because:
-
-- The bucket must exist before `terraform init`, so the configuration that stores its state there cannot create it.
-- `terraform destroy` can never delete the state it depends on.
-- The bucket can be protected and audited independently of the environment.
-
-[scripts/bootstrap-state.sh](scripts/bootstrap-state.sh) creates the bucket with the AWS CLI and writes the backend configuration for Terraform:
-
-```bash
-export AWS_PROFILE=karpenter
-export AWS_REGION=us-east-1
-./scripts/bootstrap-state.sh
-```
-
-The script:
-
-1. Checks the AWS identity and stops if credential environment variables would override the profile.
-2. Creates the bucket `eks-karpenter-tfstate-` followed by the account ID, unless it already exists in the account.
-3. Enables versioning and default encryption, blocks all public access and adds a bucket policy that denies requests without TLS.
-4. Adds a lifecycle rule that expires old state versions after 90 days.
-5. Writes `terraform/backend.hcl` with the bucket name and region. The file is git-ignored because the bucket name contains the account ID.
-6. Verifies every setting.
-
-`make bootstrap` runs the same script. The script is idempotent, so running it again only reapplies the same settings. To verify the backend without changing anything:
-
-```bash
-./scripts/bootstrap-state.sh --check
-```
-
-State locking uses the S3 native lockfile (`use_lockfile = true`), so no DynamoDB table is needed. To use a different bucket name, set `TF_STATE_BUCKET` before running the script.
-
-### 4. Create the EC2 Spot service-linked role
-
-Karpenter launches Spot instances, which need the `AWSServiceRoleForEC2Spot` service-linked role. Accounts that have never used Spot do not have it yet:
-
-```bash
-aws iam create-service-linked-role --aws-service-name spot.amazonaws.com
-```
-
-If the role already exists, the command fails with an `InvalidInput` error, which is safe to ignore.
-
-### 5. Run the preflight checks
-
-```bash
-make preflight
-```
-
-This read-only check covers:
-
-- the required tools, and the minimum versions of Terraform, the AWS CLI and kubectl
-- the AWS identity and region, and that no credential environment variables override the profile
-- the state backend, with `scripts/bootstrap-state.sh --check`
-- the Spot service-linked role
-- standard support for the Kubernetes version and whether the cluster already exists
-- the EC2 vCPU, VPC and Elastic IP quotas
-- your public IP address, which becomes the only CIDR allowed to reach the public EKS API endpoint
-
-### 6. Provision the infrastructure
-
-```bash
-make init
-make plan
-make apply
-```
-
-`make init` initialises Terraform with the generated `terraform/backend.hcl`. `make plan` writes a saved plan for review and `make apply` applies exactly that plan. The first apply takes about 17 minutes and creates:
-
-- the VPC, subnets, NAT gateway and route tables
-- the EKS cluster, managed add-ons and the system node group
-- the Karpenter controller and node IAM roles, the Pod Identity association and the node access entry
-- the SQS interruption queue and EventBridge rules
-- the Karpenter CRDs and controller, installed with Helm
-- the FIS experiment template for the Spot interruption scenario
-
-The recorded deployment, with timings, health checks and the smoke test, is in [docs/deployment.md](docs/deployment.md).
-
-### 7. Connect to the cluster
-
-```bash
-make kubeconfig
-kubectl get nodes -L karpenter.sh/controller,kubernetes.io/arch
-kubectl get pods -n kube-system -l app.kubernetes.io/name=karpenter
-```
-
-Expected result: two system nodes in the `Ready` state and two Karpenter pods in the `Running` state.
-
-`make kubeconfig` writes `.kube/eks-karpenter-demo.config` for this project and also adds the cluster to `~/.kube/config` as the current context, so every terminal that uses `~/.kube/config` switches to this cluster. To keep a terminal on this cluster after you switch `~/.kube/config` back to another context, point `KUBECONFIG` at the project file:
-
-```bash
-export KUBECONFIG="$PWD/.kube/eks-karpenter-demo.config"
-```
-
-`make destroy` deletes the project file and removes the cluster from `~/.kube/config`.
-
-### 8. Apply the Karpenter configuration
-
-```bash
-make karpenter
-kubectl get ec2nodeclasses,nodepools
-```
-
-`make karpenter` renders the templates in `kubernetes/karpenter/` with values from the Terraform outputs and applies them. It then creates the `karpenter-tests` namespace and runs every scenario manifest through a server-side dry run, so the CRD validation rules are checked before the tests. Expected result: the `default` EC2NodeClass and the `general` NodePool both show `READY` as `True`.
-
-### 9. Check that Karpenter launches a node
-
-A one-pod smoke test confirms the path from a pending pod to a running node before the longer scenarios:
-
-```bash
-kubectl apply -f kubernetes/workloads/inflate.yaml
-kubectl scale deployment inflate -n karpenter-tests --replicas=1
-kubectl get nodeclaims -w
-```
-
-Within about a minute the NodeClaim shows `READY` as `True` and the pod runs, usually on a small Spot instance. Delete the Deployment, and Karpenter removes the empty node about two minutes later: one minute of `consolidateAfter`, then the drain and termination.
-
-```bash
-kubectl delete deployment inflate -n karpenter-tests
-kubectl get nodeclaims -w
-```
-
-In the recorded run the pod ran on a Graviton `c7g.large` Spot instance 43 seconds after the scale-up, and the node was removed 118 seconds after the Deployment was deleted.
-
-### 10. Run the test scenarios
-
-Run one scenario at a time. Scenario names match the directories in `tests/scenarios/`. A scenario takes 3 to 34 minutes, and all eleven take about 1 hour 45 minutes:
-
-```bash
-make test-list
-make test SCENARIO=01-provisioning
-```
-
-Each scenario applies its manifests, waits for the expected behaviour, records measurements as `RESULT` lines and checks as `PASS` or `FAIL` lines, then removes its resources. The full output is saved in `tests/results/`. To keep the resources for inspection:
-
-```bash
-KEEP_RESOURCES=true make test SCENARIO=01-provisioning
-make test-cleanup SCENARIO=01-provisioning
-```
-
-Watch Karpenter in a second terminal:
-
-```bash
-export KUBECONFIG="$PWD/.kube/eks-karpenter-demo.config"
-kubectl get nodeclaims -w
-kubectl logs -n kube-system -l app.kubernetes.io/name=karpenter -f
-eks-node-viewer --resources cpu,memory --extra-labels karpenter.sh/nodepool,karpenter.sh/capacity-type
-```
-
-Full instructions, expected results and the recorded output of every scenario are in [docs/testing.md](docs/testing.md).
-
-## Destroy the environment
-
-Karpenter launches EC2 instances that are not in Terraform state. If they are still running when Terraform deletes the VPC, the destroy fails and leaves billable resources behind. `make destroy` therefore tears down in a fixed order:
-
-1. Delete the `karpenter-tests` namespace and any NodeOverlays.
-2. Delete all NodePools and wait until no NodeClaims remain.
-3. Delete the EC2NodeClasses while the Karpenter controller still runs, so that it removes the instance profiles it created.
-4. Run `terraform destroy`.
-5. Delete `.kube/eks-karpenter-demo.config` and remove the cluster from `~/.kube/config`.
-6. Run `make verify-clean`.
-
-```bash
-make destroy
-```
-
-The script asks you to type the cluster name before it deletes anything. The teardown takes about 16 minutes. It stops before `terraform destroy` if it cannot read the Kubernetes API, so a failed call is never mistaken for a cluster without Karpenter nodes. Terraform uninstalls the Helm releases through the API endpoint, so the endpoint must still accept your IP address. If your IP has changed since the apply, run `make plan` and `make apply` first.
-
-`make verify-clean` can also be run on its own at any time:
-
-```bash
-make verify-clean
-```
-
-It looks for the EKS cluster, EC2 instances, launch templates, EBS volumes, network interfaces, security groups, the VPC, NAT gateways, Elastic IPs, load balancers, the SQS queue, EventBridge rules, CloudWatch log groups, IAM roles, policies and instance profiles, FIS templates and KMS keys that belong to the cluster, and fails if any remain. An AWS CLI error, for example from an expired session, also fails the check. Resources that only the Resource Groups Tagging API still lists produce a warning, because that API can keep listing deleted resources for hours.
-
-After the destroy, only these remain:
-
-- the S3 state bucket, which is kept on purpose (see [step 3](#3-bootstrap-the-terraform-state-backend))
-- the KMS key used for secrets encryption, scheduled for deletion after a 7-day waiting period, during which AWS does not charge for it
-- local files that git ignores: the rendered manifests and schemas, any saved plan, the scenario logs in `tests/results/`, the Terraform provider cache and `terraform/backend.hcl`
-
-Remove the rendered manifests, schemas, any saved plan and the scenario logs with:
-
-```bash
-make clean
-rm -rf tests/results
-```
-
-The recorded teardown, with timings and the output of the clean-up check, is in [docs/cleanup.md](docs/cleanup.md).
-
-### Delete the state bucket (optional)
-
-Do this only after `make verify-clean` passes and the state is no longer needed. The bucket is versioned, so every object version and delete marker must be removed before the bucket can be deleted:
-
-```bash
-export AWS_PROFILE=karpenter
-ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
-TF_STATE_BUCKET="eks-karpenter-tfstate-${ACCOUNT_ID}"
-
-aws s3api delete-objects --bucket "${TF_STATE_BUCKET}" --delete "$(aws s3api list-object-versions \
-  --bucket "${TF_STATE_BUCKET}" --output json \
-  --query '{Objects: Versions[].{Key: Key, VersionId: VersionId}}')"
-
-aws s3api delete-objects --bucket "${TF_STATE_BUCKET}" --delete "$(aws s3api list-object-versions \
-  --bucket "${TF_STATE_BUCKET}" --output json \
-  --query '{Objects: DeleteMarkers[].{Key: Key, VersionId: VersionId}}')"
-
-aws s3api delete-bucket --bucket "${TF_STATE_BUCKET}"
-```
-
-If there are no delete markers, the second command returns a validation error, which is safe to ignore.
-
-## Security
-
-- Karpenter authenticates with EKS Pod Identity. The project stores no credentials.
-- Cluster access uses EKS access entries. The `aws-auth` ConfigMap is not used.
-- The public API endpoint accepts traffic only from the operator's IP address. Nodes run in private subnets.
-- Nodes enforce IMDSv2 with a hop limit of 1 and use encrypted gp3 volumes.
-- Kubernetes secrets are envelope-encrypted with a customer managed KMS key.
-- There is no SSH access. Nodes are reached through SSM Session Manager.
-- Control plane logs (all five types) and VPC flow logs are sent to CloudWatch Logs.
-- Terraform state is versioned, encrypted and reachable over TLS only.
-- Module, provider, chart and AMI versions are pinned.
-- CI scans the Terraform code with Trivy and Checkov and validates the manifests with kubeconform.
-
-## Project structure
-
-```
+```text
 .
-├── terraform/                 Terraform root module
-│   ├── versions.tf            Terraform and provider versions
-│   ├── providers.tf           AWS and Helm providers
-│   ├── backend.tf             S3 backend, bucket and region read from backend.hcl
-│   ├── variables.tf
-│   ├── locals.tf              Availability Zones, shared names and tags
-│   ├── vpc.tf
-│   ├── eks.tf
-│   ├── karpenter.tf           Karpenter IAM, Pod Identity, SQS and EventBridge
-│   ├── helm.tf                Karpenter CRD and controller charts
-│   ├── fis.tf                 Spot interruption experiment
-│   └── outputs.tf
+├── .github/workflows/     Static checks, security scans and offline tests
+├── docs/                  Guides, diagrams and screenshots
 ├── kubernetes/
-│   ├── karpenter/             EC2NodeClass and NodePool templates
-│   └── workloads/             Test namespace and the shared inflate Deployment
+│   ├── karpenter/         EC2NodeClass and NodePool templates
+│   └── workloads/         Test namespace and shared test workload
+├── scripts/               Deployment, verification, cleanup and local checks
+├── terraform/             Root module: network, EKS, Karpenter, event routing and FIS
+│   └── tests/             Tests of the module with mocked providers
 ├── tests/
-│   ├── lib.sh                 Helpers shared by the scenarios
-│   └── scenarios/             01-provisioning to 11-node-repair, manifests and run.sh each
-├── scripts/                   Workflow scripts, described in docs/scripts.md
-│   ├── lib.sh                 Shared settings, including the pinned AMI aliases
-│   ├── bootstrap-state.sh     Create and verify the S3 state bucket
-│   ├── preflight.sh           Read-only checks before deployment
-│   ├── apply-karpenter.sh     Apply the Karpenter configuration and dry-run the test manifests
-│   ├── run-scenario.sh        Run or clean up one scenario
-│   ├── destroy.sh             Ordered teardown
-│   ├── verify-clean.sh        Read-only check for leftover resources
-│   ├── render-manifests.sh    Render the templates into .rendered/
-│   ├── generate-schemas.sh    Build kubeconform schemas from the Karpenter CRD chart
-│   └── validate-manifests.sh  Validate the manifests with kubeconform
-├── docs/                      Architecture, features, production, deployment, testing, scripts, clean-up and troubleshooting
-│   └── images/                Diagrams, logos and console screenshots
-├── .github/workflows/ci.yaml  Static checks on every push and pull request
-├── .pre-commit-config.yaml    Checks that run before each commit
-├── .tflint.hcl                TFLint rules
-└── Makefile                   Single entry point for every workflow
+│   ├── guards/            Offline tests of the safeguards
+│   └── scenarios/         Eleven validation scenarios with their manifests
+├── config.env.example     Template for the deployment settings
+└── Makefile               Entry point of all workflows
 ```
+
+Git ignores `config.env`, the backend configuration, saved plans, kubeconfig files and scenario logs, because they contain details of the deployment.
 
 ## Documentation
 
-| Document | Content |
+| Guide | Content |
 |---|---|
-| [docs/architecture.md](docs/architecture.md) | Design decisions and trade-offs |
-| [docs/karpenter-features.md](docs/karpenter-features.md) | How each Karpenter feature is configured |
-| [docs/production.md](docs/production.md) | Why Karpenter suits production, the recommended baseline and the changes from this demonstration |
-| [docs/deployment.md](docs/deployment.md) | The recorded deployment, health checks and smoke test |
-| [docs/testing.md](docs/testing.md) | Test scenarios, expected results and the recorded output |
-| [docs/scripts.md](docs/scripts.md) | What each script does and which Make target runs it |
-| [docs/cleanup.md](docs/cleanup.md) | Teardown order, safeguards and the recorded clean-up |
-| [docs/troubleshooting.md](docs/troubleshooting.md) | Common problems and fixes |
+| [Architecture](docs/architecture.md) | Components, network, access, IAM roles and design decisions |
+| [Implementation](docs/implementation-guide.md) | Complete procedure from the prerequisites to the verified cleanup |
+| [Karpenter configuration](docs/karpenter-configuration.md) | Behaviour, settings and limitations of each feature |
+| [Testing](docs/testing.md) | Scenarios, recorded results and validation coverage |
+| [Operations](docs/operations.md) | Commands, safeguards, Terraform state, updates, monitoring and CI |
+| [Production considerations](docs/production.md) | Recommended settings, workload requirements and limitations |
+| [Cleanup](docs/cleanup.md) | Ordered removal, verification, retained resources and recovery |
+| [Troubleshooting](docs/troubleshooting.md) | Messages of the scripts and common faults |
+
+## Cleanup
+
+Karpenter launches instances that Terraform does not know. `make destroy` therefore removes the workloads and the Karpenter nodes first, then the Terraform resources, and finally verifies the result:
+
+```bash
+make destroy-preview
+make destroy
+```
+
+The preview changes nothing. `make destroy` shows the same list and continues only after a confirmation. Do not run `terraform destroy` directly. The state bucket remains, and the [cleanup guide](docs/cleanup.md#retained-resources) explains how to remove it safely.
+
+## Production considerations
+
+The implementation has been validated with small workloads in one cluster. It is a starting point and not a finished production platform. The most important limitations are:
+
+- **Network:** one NAT gateway serves three zones. If its zone fails, all nodes lose outbound access, and Karpenter cannot launch new ones.
+- **Access:** the API endpoint is public for one IP address, and the identity that runs Terraform becomes cluster administrator. Minimum AWS permissions have not been determined.
+- **Disruption:** Spot interruptions, expiration and hardware faults end pods in spite of budgets and annotations. Availability needs several replicas in different zones.
+- **Experimental features:** all five alpha feature gates are enabled for the whole cluster.
+- **Operation:** there is no monitoring stack, no backup and no test of version upgrades or large clusters.
+
+The [production guide](docs/production.md) lists all limitations with their consequences and alternatives.
 
 ## Licence
 
