@@ -1,9 +1,12 @@
+# Deployment settings with the AWS account ID
+config.env
+
 # Terraform
 .terraform/
 *.tfstate
 *.tfstate.*
 *.tfplan
-tfplan
+tfplan*
 *.tfvars
 *.tfvars.json
 crash.log
@@ -22,7 +25,8 @@ terraform/backend.hcl
 terraform/.helm/
 
 # Kubernetes
-kubeconfig*
+/kubeconfig*
+*.kubeconfig
 .kube/
 .rendered/
 .schemas/
@@ -33,8 +37,15 @@ tests/results/
 # Credentials and secrets
 .env
 .env.*
+.aws/
 *.pem
 *.key
+*.p12
+*.pfx
+
+# Editable diagram sources
+*.drawio
+*.drawio.bkp
 
 # Editors and operating systems
 .vscode/

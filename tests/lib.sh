@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Helpers for the test scenarios. Each tests/scenarios/<name>/run.sh sources this file,
-# defines run_scenario and cleanup_scenario, then calls scenario_main "$@".
-# scripts/run-scenario.sh sets KUBECONFIG and the Terraform values before it starts a scenario.
+# defines run_scenario and cleanup_scenario, then calls scenario_main "$@", which verifies the
+# deployment and the cluster before any kubectl call, also when run.sh is started directly.
+# scripts/run-scenario.sh renders the manifests and exports the Terraform values.
 # Predicates return API_ERROR when a kubectl call fails, so that an API error never satisfies
 # a wait or a check. The variables below are used by the scenarios that source this file.
 # shellcheck disable=SC2034
@@ -414,20 +415,22 @@ run_cleanup() {
     warn "KEEP_RESOURCES=true: the scenario resources stay in place. Remove them with: make test-cleanup SCENARIO=${SCENARIO_NAME}"
     return 0
   fi
-  section "Clean-up"
+  section "Cleanup"
   cleanup_scenario
 }
 
 on_exit() {
   local status=$?
   trap - EXIT
-  run_cleanup || warn "Clean-up did not finish. Run: make test-cleanup SCENARIO=${SCENARIO_NAME}"
+  run_cleanup || warn "Cleanup did not finish. Run: make test-cleanup SCENARIO=${SCENARIO_NAME}"
   exit "${status}"
 }
 
 scenario_main() {
   local action="${1:-run}"
   [[ -d "${RENDERED_DIR}/kubernetes" ]] || fail "Rendered manifests not found in ${RENDERED_DIR}. Run the scenario with make test."
+  require_deployment
+  use_cluster
 
   case "${action}" in
     run)
@@ -439,7 +442,7 @@ scenario_main() {
       ((CHECK_FAILURES == 0))
       ;;
     cleanup)
-      section "Clean-up"
+      section "Cleanup"
       cleanup_scenario
       ;;
     *)

@@ -22,14 +22,17 @@ locals {
   # Karpenter tags its instances with karpenter.sh/nodepool, so FIS can target this NodePool only
   fis_target_nodepool = "spot-interruption"
 
+  # The scripts use Project, Cluster and ManagedBy to verify the ownership of a resource
   tags = merge(
     {
-      Project     = "eks-karpenter-terraform"
-      Cluster     = var.cluster_name
       Environment = "demo"
-      ManagedBy   = "terraform"
       Repository  = "github.com/danlix2000/eks-karpenter-terraform"
     },
     var.tags,
+    {
+      Project   = "eks-karpenter-terraform"
+      Cluster   = var.cluster_name
+      ManagedBy = "terraform"
+    },
   )
 }

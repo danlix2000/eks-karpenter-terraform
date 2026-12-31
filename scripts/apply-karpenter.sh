@@ -9,12 +9,9 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 main() {
-  require_tools aws kubectl terraform jq envsubst curl
-  check_credential_env
-  check_aws_identity >/dev/null
-  cluster_exists || fail "Cluster ${CLUSTER_NAME} does not exist. Run make apply first."
-  check_api_access
-  use_cluster_kubeconfig
+  require_tools kubectl terraform envsubst curl
+  require_deployment
+  use_cluster
 
   "${LIB_DIR}/render-manifests.sh"
   kubectl apply -f "${RENDERED_DIR}/kubernetes/karpenter/"

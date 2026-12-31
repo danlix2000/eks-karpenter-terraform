@@ -1,3 +1,13 @@
+variable "aws_account_id" {
+  description = "ID of the AWS account that owns the deployment. The AWS provider refuses to work in any other account."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9]{12}$", var.aws_account_id))
+    error_message = "Provide the 12-digit AWS account ID."
+  }
+}
+
 variable "region" {
   description = "AWS region for all resources."
   type        = string
@@ -81,7 +91,7 @@ variable "log_retention_in_days" {
 }
 
 variable "tags" {
-  description = "Additional tags applied to every resource that Terraform creates."
+  description = "Additional tags applied to every resource that Terraform creates. They cannot replace the tags that identify the deployment."
   type        = map(string)
   default     = {}
 }

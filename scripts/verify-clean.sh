@@ -1,208 +1,236 @@
 #!/usr/bin/env bash
-# Read-only check that no resources of the environment remain after a destroy.
-# The S3 state bucket is kept on purpose and is not checked.
+# Read-only check that no resources of the deployment in config.env remain after a destroy. Queries
+# are limited to the names, tags and paths of this deployment where the AWS API allows it. IAM and
+# FIS can only be listed as a whole, so their results are filtered by name and ownership tag.
+#
+# Exit status: 0 nothing remains, 1 resources remain, 2 at least one check could not be completed.
+#
+# The single-quoted jq programs use jq variables:
+# shellcheck disable=SC2016
 set -euo pipefail
 
 # shellcheck source=scripts/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-readonly CLUSTER_TAG="kubernetes.io/cluster/${CLUSTER_NAME}"
-readonly QUEUE_NAME="${CLUSTER_NAME}-karpenter"
-# EC2 resources carry at least one of these: the Kubernetes cluster tag, the project tag from the
-# provider default_tags, or the tag that EKS adds to the node group volumes.
-readonly EC2_FILTERS=(
-  "Name=tag-key,Values=${CLUSTER_TAG}"
-  "Name=tag:Cluster,Values=${CLUSTER_NAME}"
-  "Name=tag:eks:cluster-name,Values=${CLUSTER_NAME}"
-)
-
-failures=0
+leftovers=0
+unverified=0
 warnings=0
 
-# expect_none <description> <command printing one line per remaining resource>
-# Any error output fails the check, so that an expired session or a missing permission is never
-# reported as a clean result.
+# expect_none <description> <function printing one line per remaining resource>
+# A function that fails or reports an error leaves the result open, so that an expired session or a
+# missing permission is never reported as a clean account.
 expect_none() {
-  local description="$1" found errors
-  shift
+  local description="$1" errors found status=0
   errors="$(mktemp)"
-  if ! found="$("$@" 2>"${errors}")" || [[ -s "${errors}" ]]; then
-    log "  FAIL  ${description}: check failed: $(tr '\n' ' ' <"${errors}")"
-    failures=$((failures + 1))
-  elif [[ -z "${found//[[:space:]]/}" ]]; then
+  found="$("$2" 2>"${errors}")" || status=$?
+  if ((status != 0)) || [[ -s "${errors}" ]]; then
+    log "  ERR   ${description}: not verified. $(tr '\n' ' ' <"${errors}")"
+    unverified=$((unverified + 1))
+  elif [[ -z "${found}" ]]; then
     log "  ok    ${description}"
   else
-    log "  FAIL  ${description}:"
+    log "  LEFT  ${description}:"
     indent <<<"${found}"
-    failures=$((failures + 1))
+    leftovers=$((leftovers + 1))
   fi
   rm -f "${errors}"
 }
 
 indent() {
-  local line
-  while IFS= read -r line; do
-    printf '          %s\n' "${line}"
-  done
+  sed 's/^/          /'
 }
 
-text_lines() {
-  tr '\t' '\n' | sed '/^\s*$/d; /^None$/d'
-}
-
-# allow_not_found <error code> <command...>: prints the command output. The given "not found" error
-# code means that the resource is gone. Any other error fails the check.
-allow_not_found() {
-  local code="$1" output
+# show <jq program> [jq options]: print the matching values of the last AWS response.
+show() {
+  local program="$1"
   shift
-  if output="$("$@" 2>&1)"; then
-    printf '%s\n' "${output}"
-  elif [[ "${output}" != *"${code}"* ]]; then
-    printf '%s\n' "${output}" >&2
-    return 1
-  fi
+  [[ -n "${AWS_RESPONSE}" ]] || fail "Unexpected empty AWS response"
+  jq -r --arg cluster "${CLUSTER_NAME}" --arg project "${PROJECT}" "$@" "${program}" <<<"${AWS_RESPONSE}"
 }
 
 eks_cluster() {
-  allow_not_found ResourceNotFoundException \
-    aws eks describe-cluster --name "${CLUSTER_NAME}" --query cluster.arn --output text
+  aws_lookup ResourceNotFoundException eks describe-cluster --name "${CLUSTER_NAME}" || return 0
+  show '.cluster | "\(.name) (\(.status))"'
+}
+
+# ec2_by_tag <describe operation> <jq program> [filters...]: EC2 resources carry the Kubernetes
+# cluster tag, the Cluster tag of the provider and the EC2NodeClass, or the tag that EKS adds to the
+# resources of a node group.
+ec2_by_tag() {
+  local operation="$1" program="$2" filter
+  shift 2
+  for filter in "tag-key,Values=kubernetes.io/cluster/${CLUSTER_NAME}" "tag:Cluster,Values=${CLUSTER_NAME}" \
+    "tag:eks:cluster-name,Values=${CLUSTER_NAME}"; do
+    aws_lookup "" ec2 "${operation}" --filters "Name=${filter}" "$@"
+    show "${program}"
+  done | sort -u
 }
 
 ec2_instances() {
-  local filter
-  for filter in "${EC2_FILTERS[@]}"; do
-    aws ec2 describe-instances --filters "${filter}" \
-      "Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped" \
-      --query 'Reservations[].Instances[].InstanceId' --output text
-  done | text_lines | sort -u
-}
-
-ec2_by_tags() {
-  local command="$1" query="$2" filter
-  for filter in "${EC2_FILTERS[@]}"; do
-    aws ec2 "${command}" --filters "${filter}" --query "${query}" --output text
-  done | text_lines | sort -u
+  ec2_by_tag describe-instances '.Reservations[].Instances[] | "\(.InstanceId) (\(.State.Name))"' \
+    "Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped"
 }
 
 launch_templates() {
-  ec2_by_tags describe-launch-templates 'LaunchTemplates[].LaunchTemplateName'
+  ec2_by_tag describe-launch-templates '.LaunchTemplates[].LaunchTemplateName'
 }
 
 ebs_volumes() {
-  ec2_by_tags describe-volumes 'Volumes[].VolumeId'
+  ec2_by_tag describe-volumes '.Volumes[].VolumeId'
 }
 
 security_groups() {
-  ec2_by_tags describe-security-groups 'SecurityGroups[].GroupId'
+  ec2_by_tag describe-security-groups '.SecurityGroups[].GroupId'
 }
 
+# The VPC CNI plugin marks its network interfaces with a tag of its own.
 network_interfaces() {
   {
-    aws ec2 describe-network-interfaces --filters "Name=tag:cluster.k8s.amazonaws.com/name,Values=${CLUSTER_NAME}" \
-      --query 'NetworkInterfaces[].NetworkInterfaceId' --output text
-    ec2_by_tags describe-network-interfaces 'NetworkInterfaces[].NetworkInterfaceId'
-  } | text_lines | sort -u
+    ec2_by_tag describe-network-interfaces '.NetworkInterfaces[].NetworkInterfaceId'
+    aws_lookup "" ec2 describe-network-interfaces \
+      --filters "Name=tag:cluster.k8s.amazonaws.com/name,Values=${CLUSTER_NAME}"
+    show '.NetworkInterfaces[].NetworkInterfaceId'
+  } | sort -u
 }
 
 vpcs() {
-  aws ec2 describe-vpcs --filters "Name=tag:Cluster,Values=${CLUSTER_NAME}" --query 'Vpcs[].VpcId' --output text | text_lines
+  aws_lookup "" ec2 describe-vpcs --filters "Name=tag:Cluster,Values=${CLUSTER_NAME}"
+  show '.Vpcs[].VpcId'
 }
 
 nat_gateways() {
-  aws ec2 describe-nat-gateways --filter "Name=tag:Cluster,Values=${CLUSTER_NAME}" "Name=state,Values=pending,available" \
-    --query 'NatGateways[].NatGatewayId' --output text | text_lines
+  aws_lookup "" ec2 describe-nat-gateways --filter "Name=tag:Cluster,Values=${CLUSTER_NAME}" \
+    "Name=state,Values=pending,available,deleting"
+  show '.NatGateways[] | "\(.NatGatewayId) (\(.State))"'
 }
 
 elastic_ips() {
-  aws ec2 describe-addresses --filters "Name=tag:Cluster,Values=${CLUSTER_NAME}" \
-    --query 'Addresses[].AllocationId' --output text | text_lines
+  aws_lookup "" ec2 describe-addresses --filters "Name=tag:Cluster,Values=${CLUSTER_NAME}"
+  show '.Addresses[].AllocationId'
+}
+
+# tagged_arns <resource type> <tag filter>: ARNs from the tagging API, which can still list a deleted
+# resource for hours. The caller confirms each one with the API of its service.
+tagged_arns() {
+  aws_lookup "" resourcegroupstaggingapi get-resources --resource-type-filters "$1" --tag-filters "$2"
+  show '.ResourceTagMappingList[].ResourceARN'
 }
 
 load_balancers() {
-  local arns arn_batch
-  arns="$(aws elbv2 describe-load-balancers --query 'LoadBalancers[].LoadBalancerArn' --output text | text_lines)"
-  if [[ -n "${arns}" ]]; then
-    while IFS= read -r arn_batch; do
-      # shellcheck disable=SC2086
-      aws elbv2 describe-tags --resource-arns ${arn_batch} --output json \
-        | jq -r --arg tag "${CLUSTER_TAG}" --arg cluster "${CLUSTER_NAME}" \
-          '.TagDescriptions[] | select(any(.Tags[]; .Key == $tag or (.Key == "Cluster" and .Value == $cluster))) | .ResourceArn'
-    done < <(xargs -n 20 <<<"${arns}")
-  fi
-  aws elb describe-load-balancers --query 'LoadBalancerDescriptions[].LoadBalancerName' --output text | text_lines \
-    | while IFS= read -r name; do
-      aws elb describe-tags --load-balancer-names "${name}" --output json \
-        | jq -r --arg tag "${CLUSTER_TAG}" '.TagDescriptions[] | select(any(.Tags[]; .Key == $tag)) | .LoadBalancerName'
-    done
+  local arns arn
+  arns="$(tagged_arns elasticloadbalancing:loadbalancer "Key=kubernetes.io/cluster/${CLUSTER_NAME}"
+    tagged_arns elasticloadbalancing:loadbalancer "Key=elbv2.k8s.aws/cluster,Values=${CLUSTER_NAME}")" || return
+  while IFS= read -r arn; do
+    case "${arn}" in
+      "") ;;
+      */app/* | */net/* | */gwy/*)
+        aws_lookup LoadBalancerNotFound elbv2 describe-load-balancers --load-balancer-arns "${arn}" || continue
+        printf '%s\n' "${arn}"
+        ;;
+      *)
+        aws_lookup LoadBalancerNotFound elb describe-load-balancers --load-balancer-names "${arn##*/}" || continue
+        printf '%s\n' "${arn}"
+        ;;
+    esac
+  done <<<"${arns}"
 }
 
 sqs_queue() {
-  allow_not_found NonExistentQueue \
-    aws sqs get-queue-url --queue-name "${QUEUE_NAME}" --query QueueUrl --output text
+  aws_lookup "AWS.SimpleQueueService.NonExistentQueue|QueueDoesNotExist" \
+    sqs get-queue-url --queue-name "${CLUSTER_NAME}-karpenter" || return 0
+  show '.QueueUrl'
 }
 
 eventbridge_rules() {
-  local targets
-  aws events list-rules --name-prefix Karpenter --query 'Rules[].Name' --output text | text_lines \
-    | while IFS= read -r rule; do
-      targets="$(aws events list-targets-by-rule --rule "${rule}" --query 'Targets[].Arn' --output text | text_lines)"
-      if grep -q ":${QUEUE_NAME}$" <<<"${targets}"; then
-        echo "${rule}"
-      fi
-    done
+  aws_lookup "" events list-rule-names-by-target \
+    --target-arn "arn:${AWS_PARTITION}:sqs:${AWS_REGION}:${AWS_ACCOUNT_ID}:${CLUSTER_NAME}-karpenter"
+  show '.RuleNames[]'
 }
 
 log_groups() {
   local prefix
   for prefix in "/aws/eks/${CLUSTER_NAME}/" "/aws/vpc-flow-log/${CLUSTER_NAME}"; do
-    aws logs describe-log-groups --log-group-name-prefix "${prefix}" --query 'logGroups[].logGroupName' --output text
-  done | text_lines
+    aws_lookup "" logs describe-log-groups --log-group-name-prefix "${prefix}"
+    show '.logGroups[].logGroupName
+      | select(startswith("/aws/eks/\($cluster)/") or . == "/aws/vpc-flow-log/\($cluster)")'
+  done
 }
 
 iam_roles() {
-  aws iam list-roles --query "Roles[?contains(RoleName, '${CLUSTER_NAME}')].RoleName" --output text | text_lines
+  local names name
+  aws_lookup "" iam list-roles --query "Roles[?starts_with(RoleName, '${CLUSTER_NAME}-')].RoleName"
+  names="$(show '.[]')"
+  while IFS= read -r name; do
+    [[ -n "${name}" ]] || continue
+    aws_lookup NoSuchEntity iam list-role-tags --role-name "${name}" || continue
+    show '.Tags | from_entries | select(.Cluster == $cluster and .Project == $project) | $name' --arg name "${name}"
+  done <<<"${names}"
 }
 
 iam_policies() {
-  aws iam list-policies --scope Local --query "Policies[?contains(PolicyName, '${CLUSTER_NAME}')].PolicyName" \
-    --output text | text_lines
+  local arns arn
+  aws_lookup "" iam list-policies --scope Local --query "Policies[?starts_with(PolicyName, '${CLUSTER_NAME}-')].Arn"
+  arns="$(show '.[]')"
+  while IFS= read -r arn; do
+    [[ -n "${arn}" ]] || continue
+    aws_lookup NoSuchEntity iam list-policy-tags --policy-arn "${arn}" || continue
+    show '.Tags | from_entries | select(.Cluster == $cluster and .Project == $project) | $name' --arg name "${arn##*/}"
+  done <<<"${arns}"
 }
 
+# Karpenter creates its instance profiles under a path that names the region and the cluster.
 instance_profiles() {
-  aws iam list-instance-profiles \
-    --query "InstanceProfiles[?contains(InstanceProfileName, '${CLUSTER_NAME}')].InstanceProfileName" \
-    --output text | text_lines
+  aws_lookup "" iam list-instance-profiles --path-prefix "/karpenter/${AWS_REGION}/${CLUSTER_NAME}/"
+  show '.InstanceProfiles[].InstanceProfileName'
 }
 
 fis_templates() {
-  aws fis list-experiment-templates --output json \
-    | jq -r --arg cluster "${CLUSTER_NAME}" '.experimentTemplates[] | select(.tags.Cluster == $cluster) | .id'
+  aws_lookup "" fis list-experiment-templates
+  show '.experimentTemplates[] | select(.tags.Cluster == $cluster and .tags.Project == $project) | .id'
 }
 
 kms_keys() {
-  local arn state
-  aws resourcegroupstaggingapi get-resources --resource-type-filters kms:key \
-    --tag-filters "Key=Cluster,Values=${CLUSTER_NAME}" --query 'ResourceTagMappingList[].ResourceARN' --output text \
-    | text_lines | while IFS= read -r arn; do
-      state="$(aws kms describe-key --key-id "${arn}" --query KeyMetadata.KeyState --output text 2>/dev/null || echo Unknown)"
-      if [[ "${state}" != "PendingDeletion" ]]; then
-        echo "${arn} (${state})"
-      fi
-    done
-  aws kms list-aliases --query "Aliases[?AliasName=='alias/eks/${CLUSTER_NAME}'].AliasName" --output text | text_lines
+  local arns arn
+  arns="$(tagged_arns kms:key "Key=Cluster,Values=${CLUSTER_NAME}")" || return
+  while IFS= read -r arn; do
+    [[ -n "${arn}" ]] || continue
+    aws_lookup NotFoundException kms describe-key --key-id "${arn}" || continue
+    show '.KeyMetadata | select(.KeyState != "PendingDeletion") | "\(.KeyId) (\(.KeyState))"'
+  done <<<"${arns}"
+  aws_lookup NotFoundException kms describe-key --key-id "alias/eks/${CLUSTER_NAME}" || return 0
+  printf 'alias/eks/%s\n' "${CLUSTER_NAME}"
 }
 
-tagged_resources() {
-  aws resourcegroupstaggingapi get-resources --tag-filters "Key=Cluster,Values=${CLUSTER_NAME}" \
-    --query 'ResourceTagMappingList[].ResourceARN' --output text | text_lines | { grep -v ':kms:' || true; }
+# The tagging API also covers resource types without a check of their own. It can list deleted
+# resources for hours, so an entry is a warning rather than a failure.
+check_tagging_api() {
+  local errors found status=0
+  errors="$(mktemp)"
+  found="$(other_tagged_resources 2>"${errors}")" || status=$?
+  if ((status != 0)) || [[ -s "${errors}" ]]; then
+    log "  ERR   Tagging API: not verified. $(tr '\n' ' ' <"${errors}")"
+    unverified=$((unverified + 1))
+  elif [[ -n "${found}" ]]; then
+    log "  WARN  The tagging API still lists these resources. It can list deleted resources for hours:"
+    indent <<<"${found}"
+    warnings=$((warnings + 1))
+  else
+    log "  ok    No other resources in the tagging API"
+  fi
+  rm -f "${errors}"
+}
+
+other_tagged_resources() {
+  aws_lookup "" resourcegroupstaggingapi get-resources --tag-filters "Key=Cluster,Values=${CLUSTER_NAME}" \
+    "Key=Project,Values=${PROJECT}"
+  show '.ResourceTagMappingList[].ResourceARN | select(contains(":kms:") | not)'
 }
 
 main() {
-  local tagged errors
-  require_tools aws jq
-  check_credential_env
-  log "Account identity: $(check_aws_identity)"
-  log "Checking for leftover resources of ${CLUSTER_NAME} in ${AWS_REGION}"
+  require_deployment
+  log "Deployment: ${DEPLOYMENT_ID}"
+  log "Identity:   ${IDENTITY_ARN}"
+  log "Checking for leftover resources"
 
   expect_none "EKS cluster" eks_cluster
   expect_none "EC2 instances" ec2_instances
@@ -222,24 +250,14 @@ main() {
   expect_none "IAM instance profiles" instance_profiles
   expect_none "FIS experiment templates" fis_templates
   expect_none "KMS keys not scheduled for deletion" kms_keys
+  check_tagging_api
 
-  errors="$(mktemp)"
-  if ! tagged="$(tagged_resources 2>"${errors}")" || [[ -s "${errors}" ]]; then
-    log "  FAIL  Tagging API: check failed: $(tr '\n' ' ' <"${errors}")"
-    failures=$((failures + 1))
-  elif [[ -n "${tagged}" ]]; then
-    log "  WARN  The tagging API still lists these resources. It can keep listing deleted resources for hours:"
-    indent <<<"${tagged}"
-    warnings=$((warnings + 1))
-  else
-    log "  ok    No other tagged resources reported by the tagging API"
-  fi
-  rm -f "${errors}"
-
-  log "  info  The S3 state bucket is kept on purpose. See README.md to delete it."
   log ""
-  log "Clean-up check finished: ${failures} failed, ${warnings} warnings"
-  ((failures == 0)) || exit 1
+  log "Kept on purpose: the state bucket ${TF_STATE_BUCKET} (see docs/cleanup.md), the service-linked"
+  log "roles for EC2 Spot and EKS, and the KMS key until its 7-day waiting period ends."
+  log "Cleanup check finished: ${leftovers} with leftovers, ${unverified} not verified, ${warnings} warnings"
+  ((leftovers == 0)) || exit 1
+  ((unverified == 0)) || exit 2
 }
 
 main "$@"

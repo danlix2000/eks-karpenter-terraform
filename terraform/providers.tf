@@ -1,6 +1,9 @@
 provider "aws" {
   region = var.region
 
+  # Any other account stops the run, whichever credentials are active
+  allowed_account_ids = [var.aws_account_id]
+
   default_tags {
     tags = local.tags
   }
