@@ -77,6 +77,12 @@ resource "aws_fis_experiment_template" "spot_interruption" {
     resource_type  = "aws:ec2:spot-instance"
     selection_mode = "COUNT(1)"
 
+    # FIS selects only instances that carry both tags, so the experiment stays inside this cluster
+    resource_tag {
+      key   = "kubernetes.io/cluster/${var.cluster_name}"
+      value = "owned"
+    }
+
     resource_tag {
       key   = "karpenter.sh/nodepool"
       value = local.fis_target_nodepool

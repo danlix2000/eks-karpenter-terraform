@@ -18,10 +18,8 @@ main() {
   WORK_DIR="$(mktemp -d)"
   trap cleanup EXIT
 
-  # An empty registry config makes the pull anonymous, whatever logins exist locally
-  helm template karpenter-crd oci://public.ecr.aws/karpenter/karpenter-crd \
-    --registry-config "${WORK_DIR}/registry-config.json" \
-    --version "${KARPENTER_VERSION}" >"${WORK_DIR}/crds.yaml" 2>/dev/null \
+  helm_offline template karpenter-crd oci://public.ecr.aws/karpenter/karpenter-crd \
+    --version "${KARPENTER_VERSION}" >"${WORK_DIR}/crds.yaml" \
     || fail "Cannot download the karpenter-crd chart ${KARPENTER_VERSION}"
 
   rm -rf "${SCHEMA_DIR}"

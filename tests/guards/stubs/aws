@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Stand-in for the AWS CLI. Logs the call and replays the response that the test prepared. A call
+# without a prepared response fails like an unexpected AWS answer. A file with the suffix .then holds
+# commands that run after the call, for example to change the next response.
+set -euo pipefail
+
+if [[ "$1" == "--version" ]]; then
+  printf 'aws-cli/2.0.0\n'
+  exit 0
+fi
+printf 'aws %s\n' "$*" >>"${STUB_DATA}/calls.log"
+response="${STUB_DATA}/aws/$1.$2"
+
+# option <name> <arguments...>: the value that follows an option.
+option() {
+  local name="$1"
+  shift
+  while (($# > 1)); do
+    [[ "$1" != "${name}" ]] || printf '%s' "$2"
+    shift
+  done
+}
+
+if [[ -f "${response}.err" ]]; then
+  cat "${response}.err" >&2
+  exit 254
+fi
+
+if [[ -f "${response}.then" ]]; then
+  # shellcheck source=/dev/null
+  source "${response}.then"
+fi
+
+case "$1 $2" in
+  "eks update-kubeconfig")
+    name="$(option --alias "$@")"
+    cat >"$(option --kubeconfig "$@")" <<KUBECONFIG
+apiVersion: v1
+kind: Config
+current-context: ${name}
+clusters:
+  - name: ${name}
+    cluster:
+      server: $(<"${STUB_DATA}/kubeconfig-server")
+KUBECONFIG
+    ;;
+  "s3api get-object" | "s3api head-object")
+    object="${STUB_DATA}/objects/$(option --key "$@")"
+    if [[ ! -f "${object}" ]]; then
+      code=404
+      [[ "$2" == "head-object" ]] || code=NoSuchKey
+      printf 'aws: [ERROR]: An error occurred (%s) when calling the operation: Not Found\n' "${code}" >&2
+      exit 254
+    fi
+    [[ "$2" == "head-object" ]] || cp "${object}" "${!#}"
+    printf '{}\n'
+    ;;
+  *)
+    if [[ ! -f "${response}.out" ]]; then
+      printf 'aws: [ERROR]: no response prepared for %s %s\n' "$1" "$2" >&2
+      exit 255
+    fi
+    cat "${response}.out"
+    ;;
+esac

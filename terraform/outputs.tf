@@ -59,6 +59,6 @@ output "fis_target_nodepool" {
 }
 
 output "configure_kubectl" {
-  description = "Command that adds the cluster to the local kubeconfig."
-  value       = "aws eks update-kubeconfig --region ${var.region} --name ${module.eks.cluster_name}"
+  description = "Command that verifies the cluster and writes the project kubeconfig. The default kubeconfig is not changed."
+  value       = "make kubeconfig"
 }

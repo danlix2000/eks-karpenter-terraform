@@ -1,0 +1,28 @@
+# Values that terraform/helm.tf passes to the karpenter chart for the deployment in
+# deployment.tftest.hcl. The Terraform test compares both, and scripts/validate-manifests.sh renders
+# the chart with this file.
+controller:
+  env:
+    - name: AWS_REGION
+      value: us-east-1
+  resources:
+    limits:
+      memory: 1Gi
+    requests:
+      cpu: 250m
+      memory: 512Mi
+dnsPolicy: Default
+nodeSelector:
+  karpenter.sh/controller: "true"
+serviceAccount:
+  name: karpenter
+settings:
+  clusterEndpoint: https://eks-karpenter-demo.example.com
+  clusterName: eks-karpenter-demo
+  featureGates:
+    capacityBuffer: true
+    nodeOverlay: true
+    nodeRepair: true
+    spotToSpotConsolidation: true
+    staticCapacity: true
+  interruptionQueue: eks-karpenter-demo-karpenter

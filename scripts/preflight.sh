@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Read-only checks that the workstation and the AWS account are ready for deployment.
+# Read-only checks that the workstation and the AWS account are ready for the deployment in
+# config.env. The quota checks count the VPCs and Elastic IP addresses of the whole region and
+# print only the totals.
 set -euo pipefail
 
 # shellcheck source=scripts/lib.sh
@@ -7,8 +9,10 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 readonly MIN_TERRAFORM="1.10.0"
 readonly MIN_KUBECTL="1.36.0"
+# The limit of the general NodePool
 readonly MIN_SPOT_VCPU=64
-readonly MIN_ON_DEMAND_VCPU=16
+# Two system nodes and up to seven Karpenter nodes in scenario 04, with two vCPUs each
+readonly MIN_ON_DEMAND_VCPU=18
 
 failures=0
 warnings=0
@@ -41,15 +45,15 @@ quota_value() {
 check_tools() {
   local tool version
   log "Tools"
-  for tool in terraform aws kubectl jq envsubst curl make; do
-    if command -v "${tool}" >/dev/null 2>&1; then
+  for tool in terraform aws kubectl jq envsubst curl make sha256sum; do
+    if type -P "${tool}" >/dev/null; then
       pass "${tool} installed"
     else
       fail_check "${tool} is not installed"
     fi
   done
 
-  if command -v terraform >/dev/null 2>&1; then
+  if type -P terraform >/dev/null; then
     version="$(terraform version -json | jq -r '.terraform_version')"
     if version_at_least "${version}" "${MIN_TERRAFORM}"; then
       pass "Terraform ${version}"
@@ -58,7 +62,7 @@ check_tools() {
     fi
   fi
 
-  if command -v aws >/dev/null 2>&1; then
+  if type -P aws >/dev/null; then
     version="$(aws --version 2>&1 | sed -E 's|^aws-cli/([0-9.]+).*|\1|')"
     if [[ "${version}" == 2.* ]]; then
       pass "AWS CLI ${version}"
@@ -67,8 +71,8 @@ check_tools() {
     fi
   fi
 
-  if command -v kubectl >/dev/null 2>&1; then
-    version="$(kubectl version --client -o json | jq -r '.clientVersion.gitVersion' | sed 's/^v//')"
+  if type -P kubectl >/dev/null; then
+    version="$(command kubectl version --client -o json | jq -r '.clientVersion.gitVersion' | sed 's/^v//')"
     if version_at_least "${version}" "${MIN_KUBECTL}"; then
       pass "kubectl ${version}"
     else
@@ -77,7 +81,7 @@ check_tools() {
   fi
 
   for tool in tflint trivy checkov kubeconform shellcheck helm yq eks-node-viewer; do
-    if command -v "${tool}" >/dev/null 2>&1; then
+    if type -P "${tool}" >/dev/null; then
       pass "${tool} installed (optional)"
     else
       warn_check "${tool} is not installed (optional)"
@@ -86,26 +90,21 @@ check_tools() {
 }
 
 check_aws() {
-  local identity status quota used cidr
+  local status=0 support quota used cidr errors
 
-  log "AWS account"
-  if (check_credential_env) 2>/dev/null; then
-    pass "No AWS credential environment variables override the ${AWS_PROFILE} profile"
-  else
-    fail_check "AWS credential environment variables are set and would override the ${AWS_PROFILE} profile"
-  fi
-
-  if ! identity="$(aws sts get-caller-identity --query Arn --output text 2>/dev/null)"; then
-    fail_check "No valid credentials for profile ${AWS_PROFILE}. Run: aws login --profile ${AWS_PROFILE}"
+  log "Deployment"
+  errors="$( (require_deployment) 2>&1)" || {
+    fail_check "${errors#Error: }"
     return
-  fi
-  pass "Identity ${identity}"
-  pass "Region ${AWS_REGION}"
+  }
+  require_deployment
+  pass "Account, profile and region match config.env: ${DEPLOYMENT_ID}"
+  pass "Identity ${IDENTITY_ARN}"
 
   if "${LIB_DIR}/bootstrap-state.sh" --check >/dev/null 2>&1; then
     pass "State backend ready (bootstrap-state.sh --check)"
   else
-    fail_check "State backend not ready. Run make bootstrap"
+    fail_check "State backend not ready. Run ./scripts/bootstrap-state.sh --check for the reason, or make bootstrap to create it"
   fi
 
   if aws iam get-role --role-name AWSServiceRoleForEC2Spot >/dev/null 2>&1; then
@@ -114,18 +113,21 @@ check_aws() {
     fail_check "EC2 Spot service-linked role is missing. Run: aws iam create-service-linked-role --aws-service-name spot.amazonaws.com"
   fi
 
-  status="$(aws eks describe-cluster-versions --cluster-versions "${KUBERNETES_VERSION}" \
+  support="$(aws eks describe-cluster-versions --cluster-versions "${KUBERNETES_VERSION}" \
     --query 'clusterVersions[0].versionStatus' --output text 2>/dev/null || true)"
-  if [[ "${status}" == "STANDARD_SUPPORT" ]]; then
+  if [[ "${support}" == "STANDARD_SUPPORT" ]]; then
     pass "EKS ${KUBERNETES_VERSION} is in standard support"
   else
-    fail_check "EKS ${KUBERNETES_VERSION} is not in standard support (status: ${status:-unknown})"
+    fail_check "EKS ${KUBERNETES_VERSION} is not in standard support (status: ${support:-unknown})"
   fi
 
-  if cluster_exists; then
-    warn_check "Cluster ${CLUSTER_NAME} already exists"
-  else
+  errors="$( (find_cluster) 2>&1)" || status=$?
+  if ((status == NOT_FOUND)); then
     pass "No existing cluster named ${CLUSTER_NAME}"
+  elif ((status == 0)); then
+    warn_check "Cluster ${CLUSTER_NAME} of this project already exists"
+  else
+    fail_check "${errors#Error: }"
   fi
 
   log "Quotas in ${AWS_REGION}"
@@ -138,9 +140,9 @@ check_aws() {
 
   quota="$(quota_value ec2 L-1216C47A)"
   if (($(printf '%.0f' "${quota}") >= MIN_ON_DEMAND_VCPU)); then
-    pass "On-demand vCPU quota ${quota%.*}"
+    pass "On-Demand vCPU quota ${quota%.*}"
   else
-    warn_check "On-demand vCPU quota ${quota%.*} is below ${MIN_ON_DEMAND_VCPU}"
+    warn_check "On-Demand vCPU quota ${quota%.*} is below ${MIN_ON_DEMAND_VCPU}"
   fi
 
   quota="$(quota_value vpc L-F678F1CE)"
@@ -169,7 +171,7 @@ check_aws() {
 
 main() {
   check_tools
-  if command -v aws >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+  if type -P aws >/dev/null && type -P jq >/dev/null; then
     check_aws
   fi
 

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Stand-in for Terraform. Logs the call, replays the prepared state and plan, and writes the files that
+# the scripts expect. Logs variables that could redirect the Helm provider to another cluster.
+set -euo pipefail
+
+if [[ "$1" == "version" ]]; then
+  printf '{"terraform_version": "1.10.0"}\n'
+  exit 0
+fi
+
+printf 'terraform %s\n' "$*" >>"${STUB_DATA}/calls.log"
+while IFS= read -r name; do
+  printf 'terraform inherited %s\n' "${name}" >>"${STUB_DATA}/calls.log"
+done < <(compgen -e | grep -E '^(KUBE_|HELM_)' || true)
+
+directory="${1#-chdir=}"
+shift
+case "$1 ${2:-}" in
+  "state pull") [[ ! -f "${STUB_DATA}/state.json" ]] || cat "${STUB_DATA}/state.json" ;;
+  "show -json") cat "${STUB_DATA}/plan.json" ;;
+  "output -json") cat "${STUB_DATA}/outputs.json" ;;
+  init\ *)
+    mkdir -p "${directory}/.terraform"
+    jq -n --arg bucket "$(sed -n 's/^bucket *= "\(.*\)"/\1/p' "${directory}/backend.hcl")" \
+      --arg key "$(sed -n 's/^key *= "\(.*\)"/\1/p' "${directory}/backend.hcl")" \
+      '{backend: {type: "s3", config: {bucket: $bucket, key: $key}}}' >"${directory}/.terraform/terraform.tfstate"
+    ;;
+  plan\ *)
+    for argument in "$@"; do
+      [[ "${argument}" != -out=* ]] || printf 'saved plan\n' >"${argument#-out=}"
+    done
+    ;;
+  apply\ *)
+    if [[ -f "${STUB_DATA}/terraform-apply.then" ]]; then
+      # shellcheck source=/dev/null
+      source "${STUB_DATA}/terraform-apply.then"
+    fi
+    ;;
+esac

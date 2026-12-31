@@ -4,6 +4,8 @@ set -euo pipefail
 
 # shellcheck source=scripts/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=scripts/state-lib.sh
+source "${LIB_DIR}/state-lib.sh"
 
 # envsubst replaces only these variables, so other dollar signs stay untouched
 # shellcheck disable=SC2016
@@ -40,9 +42,10 @@ main() {
 
   require_tools envsubst find
   if [[ "${mode}" == "terraform" ]]; then
-    require_tools terraform jq
+    require_deployment
     load_terraform_outputs
   else
+    export CLUSTER_NAME="${CLUSTER_NAME:-${DEFAULT_CLUSTER_NAME}}"
     export KARPENTER_NODE_ROLE="${KARPENTER_NODE_ROLE:-${CLUSTER_NAME}-karpenter-node}"
   fi
 

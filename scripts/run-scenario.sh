@@ -4,6 +4,8 @@ set -euo pipefail
 
 # shellcheck source=scripts/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=scripts/state-lib.sh
+source "${LIB_DIR}/state-lib.sh"
 
 readonly SCENARIOS_DIR="${REPO_ROOT}/tests/scenarios"
 readonly RESULTS_DIR="${REPO_ROOT}/tests/results"
@@ -40,13 +42,10 @@ main() {
     || fail "Unknown scenario ${scenario}. Available: $(list_scenarios | tr '\n' ' ')"
   [[ "${action}" == "run" || "${action}" == "cleanup" ]] || fail "Unknown action ${action}. Use run or cleanup."
 
-  require_tools aws kubectl terraform jq envsubst curl
-  check_credential_env
-  check_aws_identity >/dev/null
-  cluster_exists || fail "Cluster ${CLUSTER_NAME} does not exist. Run make apply first."
-  check_api_access
+  require_tools kubectl terraform envsubst curl
+  require_deployment
+  use_cluster
   load_terraform_outputs
-  use_cluster_kubeconfig
   "${LIB_DIR}/render-manifests.sh" >/dev/null
 
   if [[ "${action}" == "run" ]]; then

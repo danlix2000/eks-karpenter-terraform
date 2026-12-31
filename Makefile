@@ -3,69 +3,71 @@ SHELL := bash
 .DEFAULT_GOAL := help
 MAKEFLAGS += --no-print-directory
 
-export AWS_PROFILE ?= karpenter
-export AWS_REGION ?= us-east-1
-export CLUSTER_NAME ?= eks-karpenter-demo
-export TF_VAR_region := $(AWS_REGION)
-export TF_VAR_cluster_name := $(CLUSTER_NAME)
-
+# The deployment comes from config.env. The scripts check it before they reach AWS or the cluster.
 TF := terraform -chdir=terraform
-TF_PLAN := tfplan
-KUBECONFIG_FILE := .kube/$(CLUSTER_NAME).config
 TRIVY_SKIP_DIRS := terraform/.terraform/modules/*/examples
+CHECKOV ?= checkov
+CONFIRM_OPTION = $(if $(CONFIRM),--confirm $(CONFIRM))
 
-.PHONY: help bootstrap preflight fmt validate lint init plan apply kubeconfig karpenter \
-	test test-cleanup test-list destroy verify-clean clean
+.PHONY: help bootstrap preflight fmt validate lint lint-terraform lint-security lint-manifests lint-scripts \
+	lint-docs test-guards test-terraform init plan apply kubeconfig karpenter test test-cleanup test-list \
+	destroy-preview destroy verify-clean delete-state clean
 
 help: ## List the available targets
-	@printf 'Usage: make <target> [SCENARIO=<name>]\n\n'
-	@grep -hE '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
-	@printf '\nProfile: %s, region: %s, cluster: %s\n' "$(AWS_PROFILE)" "$(AWS_REGION)" "$(CLUSTER_NAME)"
+	@printf 'Usage: make <target> [SCENARIO=<name>] [CONFIRM=<account>/<region>/<cluster>]\n\n'
+	@grep -hE '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
 
 bootstrap: ## Create or verify the S3 state bucket and write terraform/backend.hcl
 	./scripts/bootstrap-state.sh
 
-preflight: ## Check tools, AWS identity, region, quotas and the state backend (read-only)
+preflight: ## Check tools, AWS account, region, quotas and the state backend (read-only)
 	./scripts/preflight.sh
 
 fmt: ## Format the Terraform code
 	$(TF) fmt -recursive
 
 validate: ## Validate the Terraform code without the remote backend
-	@if [[ ! -d terraform/.terraform/modules ]]; then $(TF) init -backend=false -input=false >/dev/null; fi
+	@if [[ ! -d terraform/.terraform/modules ]]; then $(TF) init -backend=false -input=false -lockfile=readonly >/dev/null; fi
 	$(TF) validate
 
-lint: validate ## Run all local checks: fmt, tflint, trivy, checkov, shellcheck and kubeconform
+lint: lint-terraform lint-security lint-manifests lint-scripts lint-docs ## Run all static checks, in parallel with make -j
+
+lint-terraform: validate ## Check the Terraform formatting, validate and run tflint
 	$(TF) fmt -check -recursive
 	tflint --chdir=terraform --config="$(CURDIR)/.tflint.hcl" --init >/dev/null
 	tflint --chdir=terraform --config="$(CURDIR)/.tflint.hcl"
-	trivy config --quiet --exit-code 1 --skip-dirs '$(TRIVY_SKIP_DIRS)' --skip-files 'terraform/$(TF_PLAN)' terraform
-	LOG_LEVEL=ERROR checkov --directory terraform --framework terraform --quiet --compact
-	shellcheck -x scripts/*.sh tests/lib.sh tests/scenarios/*/run.sh
+
+lint-security: validate ## Scan the Terraform code with trivy and checkov, and the Git history with gitleaks
+	trivy config --quiet --exit-code 1 --skip-dirs '$(TRIVY_SKIP_DIRS)' --skip-files 'terraform/tfplan*' terraform
+	LOG_LEVEL=ERROR $(CHECKOV) --directory terraform --framework terraform --quiet --compact
+	gitleaks git --no-banner --redact .
+
+lint-manifests: ## Render and validate the Kubernetes manifests and the karpenter chart
 	./scripts/validate-manifests.sh
 
-init: ## Initialise Terraform with the S3 backend in terraform/backend.hcl
-	@[[ -f terraform/backend.hcl ]] || { echo "terraform/backend.hcl not found. Run make bootstrap first." >&2; exit 1; }
-	$(TF) init -backend-config=backend.hcl -input=false
+lint-scripts: ## Run shellcheck on all scripts
+	shellcheck -x scripts/*.sh tests/lib.sh tests/scenarios/*/run.sh tests/guards/*.sh tests/guards/stubs/*
 
-plan: ## Write a saved plan, with API access limited to this workstation's public IP
-	@source scripts/lib.sh && check_credential_env && check_aws_identity >/dev/null \
-		&& export TF_VAR_endpoint_public_access_cidrs="[\"$$(operator_cidr)\"]" \
-		&& echo "EKS API access allowed from $${TF_VAR_endpoint_public_access_cidrs}" \
-		&& $(TF) plan -input=false -out=$(TF_PLAN)
+lint-docs: ## Check the links and anchors in the documentation
+	./scripts/check-links.sh
+
+test-guards: ## Test the safety guards offline with stubbed AWS, Kubernetes and Terraform commands
+	./tests/guards/run.sh
+
+test-terraform: validate ## Test the Terraform module offline with mocked providers
+	$(TF) test
+
+init: ## Initialise Terraform with the state of the deployment in config.env
+	./scripts/init.sh
+
+plan: ## Write a saved plan, with EKS API access limited to this workstation's public IP
+	./scripts/plan.sh
 
 apply: ## Apply the saved plan (creates billable AWS resources)
-	@[[ -f terraform/$(TF_PLAN) ]] || { echo "No saved plan. Run make plan first." >&2; exit 1; }
-	$(TF) apply -input=false $(TF_PLAN)
-	rm -f terraform/$(TF_PLAN)
+	./scripts/apply.sh $(CONFIRM_OPTION)
 
-kubeconfig: ## Write .kube/<cluster>.config and add the cluster to ~/.kube/config
-	mkdir -p .kube
-	aws eks update-kubeconfig --name $(CLUSTER_NAME) --region $(AWS_REGION) --profile $(AWS_PROFILE) \
-		--alias $(CLUSTER_NAME) --kubeconfig $(KUBECONFIG_FILE)
-	aws eks update-kubeconfig --name $(CLUSTER_NAME) --region $(AWS_REGION) --profile $(AWS_PROFILE) \
-		--alias $(CLUSTER_NAME)
-	@echo "Use this cluster only: export KUBECONFIG=$(CURDIR)/$(KUBECONFIG_FILE)"
+kubeconfig: ## Verify the cluster and write .kube/<cluster>.config (the default kubeconfig is not changed)
+	./scripts/kubeconfig.sh
 
 karpenter: ## Apply the default EC2NodeClass and the general NodePool, then dry-run the test manifests
 	./scripts/apply-karpenter.sh
@@ -81,11 +83,17 @@ test-cleanup: ## Remove the resources of one scenario, for example after KEEP_RE
 test-list: ## List the test scenarios
 	./scripts/run-scenario.sh --list
 
-destroy: ## Delete workloads and Karpenter nodes, then destroy all Terraform resources
-	./scripts/destroy.sh
+destroy-preview: ## Show what make destroy would delete (read-only)
+	./scripts/destroy.sh --preview
 
-verify-clean: ## Confirm that no billable resources of the cluster remain (read-only)
+destroy: ## Delete workloads and Karpenter nodes, then destroy all Terraform resources
+	./scripts/destroy.sh $(CONFIRM_OPTION)
+
+verify-clean: ## Confirm that no resources of the deployment remain (read-only)
 	./scripts/verify-clean.sh
 
+delete-state: ## Back up and delete the Terraform state of a destroyed deployment
+	./scripts/delete-state.sh $(CONFIRM_OPTION)
+
 clean: ## Remove local generated files: rendered manifests, schemas and saved plans
-	rm -rf .rendered .schemas terraform/$(TF_PLAN)
+	rm -rf .rendered .schemas terraform/tfplan terraform/tfplan.record terraform/tfplan.destroy

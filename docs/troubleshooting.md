@@ -1,216 +1,205 @@
 # Troubleshooting
 
-Common problems and how to fix them. Run commands from the repository root with `AWS_PROFILE=karpenter` and `AWS_REGION=us-east-1` set, or through the Makefile.
-
-## AWS credentials
-
-**`No valid credentials for profile karpenter`**
-
-The `aws login` session lasts up to 12 hours. Sign in again:
+This guide lists the messages of the scripts and common faults with their causes and solutions. Run the commands from the root of the repository. Direct AWS CLI, Terraform and `kubectl` commands need these variables, with the values from your `config.env`:
 
 ```bash
-aws login --profile karpenter
-aws sts get-caller-identity --profile karpenter
+export AWS_PROFILE=karpenter AWS_REGION=us-east-1
+export KUBECONFIG="$PWD/.kube/eks-karpenter-demo.config"
 ```
 
-**`ExpiredToken` or `Unauthorized` while a scenario or the destroy runs**
+## Configuration and credentials
 
-The `aws login` session ended during the run. Scenario waits stop after three failed Kubernetes API calls in a row, `make destroy` stops before `terraform destroy`, and `make verify-clean` reports `check failed` instead of `ok`. Sign in again, remove what the interrupted scenario left behind, then run it again:
+| Message | Cause | Solution |
+|---|---|---|
+| `config.env not found` | The configuration does not exist yet | `cp config.env.example config.env`, then set `AWS_ACCOUNT_ID` |
+| `AWS_REGION is ... in the environment, but config.env gives ...` | A variable from another project or a value on the `make` command line contradicts the configuration | Unset the variable, or correct `config.env` if the value in the file is wrong |
+| `AWS_ACCESS_KEY_ID is set and would override the deployment in config.env` | Environment variables take precedence over the profile | `unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN` |
+| `Profile ... signs in to account ..., but config.env expects ...` | The profile belongs to another account | Correct the profile or the account ID. Do not continue before you know which one is right |
+| `Missing or expired credentials for 'aws ...'` | The session has expired or the profile does not exist | `aws login --profile karpenter` |
+| `Access denied for 'aws ...'` | The identity lacks the permission for the call in the message | Add the permission. The script cannot tell whether the resource exists, so it stops |
+| `Network or AWS API failure for 'aws ...'` | Connection problem, throttling or a fault of the service | Run the command again |
+
+### The session expires during a run
+
+Scenarios stop after three failed calls to the Kubernetes API in a row. `make destroy` stops before the next step, and `make verify-clean` reports `ERR`. Sign in again and repeat the command. After a scenario, remove its resources first:
 
 ```bash
 aws login --profile karpenter
 make test-cleanup SCENARIO=11-node-repair
-make test SCENARIO=11-node-repair
 ```
 
-Before a long step such as scenario 11 or `make destroy`, sign in again if less than two hours of the session remain.
+Sign in again before scenario 11 or a cleanup if your session ends soon.
 
-**`AWS_ACCESS_KEY_ID is set and would override the karpenter profile`**
+## Terraform state
 
-Credential environment variables take precedence over the profile, so the scripts refuse to run with them. Unset them:
+| Message | Cause | Solution |
+|---|---|---|
+| `terraform/backend.hcl is missing or was written for another deployment` | `config.env` has changed, or the bucket has not been prepared | `make bootstrap` |
+| `Terraform is not initialised for ...` | Terraform still uses the state of another deployment | `make init` |
+| `Bucket ... is tagged for another project` | Another project uses the bucket name | Set `TF_STATE_BUCKET` in `config.env` to another name |
+| `Access denied for 'aws s3api head-bucket ...'` | Bucket names are unique across all AWS accounts, and another account may own this name | Set `TF_STATE_BUCKET` in `config.env` to another name |
+| `... bucket setting(s) do not meet the requirements` | The bucket has a different setting, which the script does not overwrite | Compare it with the [required settings](operations.md#bucket-settings) |
+| `The previous state key ... still tracks resources of ...` | An earlier version of this repository created the deployment | [Move the state](operations.md#move-a-state-from-the-previous-key) |
+| `The saved plan was not made for ...` | `config.env` or the plan has changed since `make plan` | `make plan` |
+| `The Terraform state tracks resources that are not verified as part of ...` | The state belongs to another cluster, account or region, or its resources lack the ownership tags | Compare the values in the message with `config.env`. Do not continue until the difference is explained |
+| `Cluster ... exists, but the state at ... does not track it` | The state is stored in another bucket, or the cluster was not created with this repository | Check `TF_STATE_BUCKET` |
+
+### The state bucket has no ownership tags
+
+The message `Bucket ... exists without the ownership tags` usually means that the bucket belongs to another project. It also appears when `make bootstrap` was interrupted directly after it had created the bucket. In this case the bucket is empty and has no tags. Check this first:
 
 ```bash
-unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+aws s3api list-object-versions --bucket <state bucket> --max-items 1
+aws s3api get-bucket-tagging --bucket <state bucket>
 ```
 
-## Terraform
-
-**`terraform/backend.hcl not found`**
-
-Run `make bootstrap` (or `./scripts/bootstrap-state.sh`). It writes the file with the bucket name for the current account.
-
-**`Error acquiring the state lock`**
-
-Another Terraform process holds the S3 lockfile, or an earlier run was interrupted. Make sure no other run is active, then remove the lock with the ID from the error message:
+Continue only if the first command returns no object and the second one reports `NoSuchTagSet`:
 
 ```bash
-terraform -chdir=terraform force-unlock <lock-id>
+aws s3api put-bucket-tagging --bucket <state bucket> \
+  --tagging 'TagSet=[{Key=Project,Value=eks-karpenter-terraform},{Key=ManagedBy,Value=scripts/bootstrap-state.sh}]'
+make bootstrap
 ```
 
-**`UnsupportedAvailabilityZoneException` when the cluster is created**
+### The state is locked
 
-EKS does not support every Availability Zone in every account. The VPC uses the first three zones that need no opt-in, from the `aws_availability_zones` data source. Check which zone EKS rejects and exclude it with the data source `exclude_names` argument.
+`Error acquiring the state lock` and `The state is locked by a running Terraform command` mean that another Terraform process is running or that an earlier one was interrupted. Make sure that no other run is active. Then remove the lock with the ID from the error message of Terraform:
 
-**`ResourceAlreadyExistsException` for a CloudWatch log group**
+```bash
+terraform -chdir=terraform force-unlock <lock ID>
+```
 
-EKS recreates `/aws/eks/<cluster>/cluster` if control plane logging was still active after Terraform deleted the log group. Delete the log group, then apply again:
+If you do not have the ID, read it from the lock file:
+
+```bash
+aws s3 cp s3://<state bucket>/eks-karpenter-terraform/<region>/<cluster>/terraform.tfstate.tflock - | jq -r '.ID'
+```
+
+## Deployment
+
+### The cluster creation fails with UnsupportedAvailabilityZoneException
+
+Amazon EKS does not support every Availability Zone in every account. The VPC uses the first three zones that need no opt-in. Exclude the zone from the error message with the argument `exclude_names` of the data source in [terraform/locals.tf](../terraform/locals.tf).
+
+### A CloudWatch log group already exists
+
+EKS can create the log group again when it writes the last log entries after Terraform has deleted the group. A later deployment then fails with `ResourceAlreadyExistsException`. `make verify-clean` finds this group. Delete it and apply again:
 
 ```bash
 aws logs delete-log-group --log-group-name /aws/eks/eks-karpenter-demo/cluster
 ```
 
-**Helm release times out during `make apply`**
+### The Helm release times out
 
-The Karpenter pods are pending or crash looping. Check them:
+The Karpenter pods do not become ready. Check their events and their log:
 
 ```bash
 make kubeconfig
-kubectl get pods -n kube-system -l app.kubernetes.io/name=karpenter
-kubectl describe pods -n kube-system -l app.kubernetes.io/name=karpenter
-kubectl logs -n kube-system -l app.kubernetes.io/name=karpenter --tail=50
+kubectl -n kube-system describe pods -l app.kubernetes.io/name=karpenter
+kubectl -n kube-system logs -l app.kubernetes.io/name=karpenter --tail=50
 ```
 
-Common causes: the system nodes are not ready yet, or the Pod Identity association or the controller policy is missing (the controller logs an `AccessDenied` or `NoCredentialProviders` error). Fix the cause, then run `make plan` and `make apply` again.
+Common causes are system nodes that are not ready and a missing Pod Identity association or permission, which the controller reports as an `AccessDenied` or credentials error. Correct the cause, then run `make plan` and `make apply` again.
 
-**`LimitExceeded: Cannot exceed quota for PolicySize: 6144` for the Karpenter controller policy**
+### Terraform would install Karpenter again
 
-The Karpenter controller policy is longer than the 6,144-character limit of a customer managed policy. `terraform/karpenter.tf` sets `enable_inline_policy = true`, which attaches the same statements as an inline role policy (limit 10,240 characters). Keep that setting when you change the module configuration.
+`Cannot read the Helm releases of ...` means that `make plan` can reach the cluster but not the Helm releases, for example after the session has expired. The script stops, because the Terraform Helm provider would report the releases as deleted. Sign in again and repeat `make plan`.
 
-**`403 Forbidden` when Helm pulls a Karpenter chart**
+### Other errors
 
-The charts in `oci://public.ecr.aws/karpenter` are public and are pulled without a login. An expired `public.ecr.aws` login in a Helm registry config causes this error. The Terraform Helm provider uses its own registry config in `terraform/.helm/`, and `scripts/generate-schemas.sh` uses an empty one, so neither reads `~/.config/helm`. For the Helm CLI itself, remove the stale login:
-
-```bash
-helm registry logout public.ecr.aws
-```
+| Error | Cause | Solution |
+|---|---|---|
+| `Cannot exceed quota for PolicySize: 6144` | The policy of the Karpenter controller is longer than a managed policy allows | Keep `enable_inline_policy = true` in [terraform/karpenter.tf](../terraform/karpenter.tf) |
+| `403 Forbidden` when Helm pulls a Karpenter chart | An expired login for `public.ecr.aws` in the Helm configuration. Terraform and the scripts use a separate registry configuration and are not affected | `helm registry logout public.ecr.aws` |
 
 ## Cluster access
 
-**`You must be logged in to the server` or a timeout from `kubectl`**
+| Message or symptom | Cause | Solution |
+|---|---|---|
+| `This workstation (...) is not allowed to reach the EKS API` | Your public IP address has changed since the last `make apply` | [Update the allowed address](operations.md#change-the-allowed-ip-address). The same steps apply during an interrupted cleanup |
+| `kubectl` times out or shows another cluster | The terminal does not use the kubeconfig of the project | `make kubeconfig`, then the `export` command that it prints |
+| `Cluster ... exists but lacks the ownership tags` | Another project uses the same cluster name | Set a different `CLUSTER_NAME` in `config.env` |
 
-The public endpoint accepts only the IP address that was detected at `make plan`. If your public IP changed, for example after switching networks, the scripts report that this workstation is not allowed. Update the allowed CIDR:
+## Karpenter
 
-```bash
-make plan
-make apply
-```
+### Pods stay pending and no NodeClaim appears
 
-The plan changes only `endpoint_public_access_cidrs`.
-
-## Karpenter provisioning
-
-**Pods stay `Pending` and no NodeClaim is created**
-
-Check the Karpenter log for the reason:
+The controller log and the events of the pod contain the reason:
 
 ```bash
-kubectl logs -n kube-system -l app.kubernetes.io/name=karpenter --tail=200 | jq -r 'select(.level != "DEBUG") | "\(.time) \(.message)"'
+kubectl -n karpenter-tests describe pod <pod>
+kubectl -n kube-system logs -l app.kubernetes.io/name=karpenter --tail=200 \
+  | jq -r 'select(.level != "DEBUG") | "\(.time) \(.message) \(.error // "")"'
 ```
 
-Common causes:
+- No NodePool matches the node selector, the affinity or the size of the pod.
+- The pod does not tolerate the taint of the NodePool. Scenarios 04 to 11 use a taint of their own.
+- The NodePool has reached its limits. Compare `kubectl get nodepools -o wide` with the manifest.
+- Fewer instance families than `minValues` remain after all other requirements.
 
-- The pod requirements do not match any NodePool, for example a node selector for a label that no NodePool sets. The log shows `incompatible with nodepool`.
-- A NodePool limit is reached. The log names the NodePool limit that blocks the launch. Compare `kubectl get nodepools -o wide` with the `limits` in the manifest.
-- The pod does not tolerate the taint of a scenario NodePool.
-
-**NodeClaims are created but never become `Ready`**
+### A NodeClaim does not become ready
 
 ```bash
 kubectl describe nodeclaim <name>
 ```
 
-- `UnfulfillableCapacity` or `InsufficientInstanceCapacity`: no capacity for the allowed instance types. Broaden the NodePool requirements, or allow on-demand.
-- `AuthFailure.ServiceLinkedRoleCreationNotPermitted` or a Spot launch error: the Spot service-linked role is missing. Create it with `aws iam create-service-linked-role --aws-service-name spot.amazonaws.com`.
-- The instance starts but does not join: check that the node role has its access entry (`aws eks list-access-entries --cluster-name eks-karpenter-demo`) and that the subnets and security group carry the `karpenter.sh/discovery` tag.
+| Observation | Cause | Solution |
+|---|---|---|
+| `InsufficientInstanceCapacity` or `UnfulfillableCapacity` | EC2 has no capacity for the allowed types | Allow more instance types, zones or On-Demand capacity |
+| `AuthFailure.ServiceLinkedRoleCreationNotPermitted` | The Spot service-linked role is missing | [Create the role](implementation-guide.md#account-settings) |
+| `VcpuLimitExceeded` or `MaxSpotInstanceCountExceeded` | An EC2 quota of the account is exhausted | Request a higher quota |
+| Launched, but not registered | The node cannot join the cluster | Check the access entry of the node role with `aws eks list-access-entries`, and the tag `karpenter.sh/discovery` on the subnets and the security group |
 
-**EC2NodeClass is not `Ready`**
+### The EC2NodeClass is not ready
 
 ```bash
 kubectl get ec2nodeclass default -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.message}{"\n"}{end}'
 ```
 
-A missing AMI alias, a misspelt role name or subnets and security groups without the discovery tag are the usual causes.
+Common causes are an AMI alias that does not exist, a wrong role name, and subnets or security groups without the discovery tag.
+
+### A node is not consolidated or replaced
+
+The events of the node, the NodeClaim and the NodePool name the reason:
+
+```bash
+kubectl get events -A --field-selector source=karpenter
+```
+
+| Event | Meaning |
+|---|---|
+| `Unconsolidatable` | Karpenter found no better option for this node, or a pod prevents the eviction |
+| `DisruptionBlocked` with `No allowed disruptions` | The disruption budget of the NodePool allows no further node |
+| `DisruptionBlocked` with `Pdb prevents pod evictions` | A PodDisruptionBudget allows no eviction |
+| `DisruptionBlocked` with `Pod has "karpenter.sh/do-not-disrupt" annotation` | An annotated pod runs on the node |
 
 ## Scenarios
 
-**A scenario timed out**
+| Symptom | Cause and solution |
+|---|---|
+| A scenario times out | It removes its resources at the end. Read the log in `tests/results/`, repeat it with `KEEP_RESOURCES=true` and inspect the cluster. Then run `make test-cleanup SCENARIO=<name>` |
+| `The default EC2NodeClass is not ready` | Run `make karpenter` |
+| 07: `No FIS experiment template in the Terraform outputs` | The Terraform variable `enable_fis_experiment` is `false`. Set it to `true` and apply again |
+| 07: the experiment finds no target | It selects only running Spot instances with the tags of this cluster and of the NodePool `spot-interruption`. Check the node and `aws fis get-experiment --id <experiment ID>` |
+| 08: the CapacityBuffer API is not found | Karpenter v1.16.0 serves only `autoscaling.x-k8s.io/v1beta1`, although its documentation shows `v1alpha1` |
+| 11: the SSM Agent does not come online | The node role needs `AmazonSSMManagedInstanceCore`, and the node needs outbound HTTPS. Check `aws ssm describe-instance-information` |
 
-The scenario removes its resources on exit. Read the log in `tests/results/`, then run the scenario again with `KEEP_RESOURCES=true` to inspect the state, and clean up afterwards:
+## Local checks
 
-```bash
-KEEP_RESOURCES=true make test SCENARIO=05-drift
-make test-cleanup SCENARIO=05-drift
-```
+**kubeconform finds no schema.** The Karpenter schemas in `.schemas/` come from the CRD chart and need network access once. Generate them again after a version change with `make clean lint-manifests`. kubeconform does not evaluate the CEL validation rules of the CRDs. `make karpenter` checks these with a dry run on the API server.
 
-**Scenario 07: `No FIS experiment template in the Terraform outputs`**
+**A guard test fails.** `./tests/guards/run.sh <prefix>` runs only the tests whose names start with the prefix, for example `./tests/guards/run.sh destroy`.
 
-Set `enable_fis_experiment = true` (the default) and apply again.
+## Cleanup
 
-**Scenario 07: the FIS experiment fails with no targets**
-
-The template targets running instances tagged `karpenter.sh/nodepool=spot-interruption`. The scenario NodePool must be Spot only and its node must be running before the experiment starts. Check the experiment with `aws fis get-experiment --id <id>`.
-
-**Scenario 08: the CapacityBuffer API is not found**
-
-The Karpenter v1.16 documentation shows `autoscaling.x-k8s.io/v1alpha1`, but the v1.16.0 CRD chart serves only `v1beta1`. Check the served versions with:
-
-```bash
-kubectl get crd capacitybuffers.autoscaling.x-k8s.io -o jsonpath='{.spec.versions[*].name}'
-```
-
-**Scenario 11: SSM Agent is not online**
-
-The node role needs `AmazonSSMManagedInstanceCore` and the node needs outbound HTTPS through the NAT gateway. Check with `aws ssm describe-instance-information`.
-
-## Validation
-
-**kubeconform cannot find a schema**
-
-`scripts/validate-manifests.sh` generates the Karpenter schemas in `.schemas/` from the `karpenter-crd` chart on first use, which needs Helm, yq and network access. Regenerate them after a Karpenter version change:
-
-```bash
-make clean
-./scripts/validate-manifests.sh
-```
-
-kubeconform checks the structure of the manifests but not the CEL validation rules in the CRDs. `make karpenter` covers those with a server-side dry run against the cluster.
-
-## Destroy
-
-**`make destroy` stops with `NodeClaims still exist`**
-
-A NodeClaim cannot finish termination, usually because a pod blocks the drain. Find it:
-
-```bash
-kubectl get nodeclaims
-kubectl describe nodeclaim <name>
-kubectl get pods -A --field-selector spec.nodeName=<node>
-```
-
-Delete the blocking pod, wait for the NodeClaim to go, then run `make destroy` again. Do not run `terraform destroy` while Karpenter instances still exist: they block the deletion of the subnets and security groups.
-
-**`DeleteConflict` for the Karpenter node IAM role**
-
-Karpenter creates instance profiles for the node role and deletes them when the EC2NodeClass is deleted. `make destroy` deletes the EC2NodeClasses while the controller is still running for this reason. If an instance profile was left behind, remove it:
-
-```bash
-aws iam list-instance-profiles-for-role --role-name eks-karpenter-demo-karpenter-node
-aws iam remove-role-from-instance-profile --instance-profile-name <name> --role-name eks-karpenter-demo-karpenter-node
-aws iam delete-instance-profile --instance-profile-name <name>
-```
-
-Then run `make destroy` again.
-
-**`make verify-clean` reports leftovers**
-
-Each finding shows the resource ID. Delete the resources in the AWS console or with the AWS CLI, starting with EC2 instances, then load balancers, network interfaces, security groups and finally the VPC. Run `make verify-clean` until it passes.
-
-**`make verify-clean` warns that the tagging API still lists resources**
-
-The Resource Groups Tagging API can keep listing deleted resources for hours. After the recorded teardown it still listed an instance that was terminated during the test scenarios. The warning does not fail the check, because the checks above it query each service directly. To confirm a listed resource, ask its own service, for example:
-
-```bash
-aws ec2 describe-instances --instance-ids <id> --query 'Reservations[].Instances[].State.Name'
-```
-
-EC2 Fleet entries of type `instant` are records of the launch requests that Karpenter makes. They have no capacity attached and cost nothing.
+| Message | Solution |
+|---|---|
+| `Delete these Services of type LoadBalancer first` | Delete the Services with `kubectl delete service` and run `make destroy` again |
+| `Cluster ... is UPDATING. Run make destroy again when it is ACTIVE or gone` | Wait until EKS has finished the running operation |
+| `Cluster ... is FAILED. Run make destroy again when it is ACTIVE or gone` | The creation of the cluster has failed. Delete it with `aws eks delete-cluster --name <cluster>`, wait until it is gone and run `make destroy` again |
+| `NodeClaims still exist after 900s` | [Find the pod that blocks the drain](cleanup.md#nodeclaims-are-not-deleted) |
+| `The EC2NodeClasses were not deleted` | [Read the status of the EC2NodeClass](cleanup.md#an-ec2nodeclass-is-not-deleted) |
+| `... no longer exists, but the Karpenter instances above still run` | [Terminate these instances](cleanup.md#the-cluster-no-longer-exists-but-karpenter-instances-still-run) |
+| `... no longer exists, but the state still lists its Helm releases` | [Remove the releases from the state](cleanup.md#the-cluster-no-longer-exists-but-the-state-contains-the-helm-releases) |
+| `DeleteConflict` for the node role | [Delete the remaining instance profile](cleanup.md#the-cluster-no-longer-exists-but-karpenter-instances-still-run) |
+| `LEFT` or `WARN` in `make verify-clean` | [Interpret the result](cleanup.md#verify-the-result) |

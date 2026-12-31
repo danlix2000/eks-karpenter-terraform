@@ -1,30 +1,26 @@
 #!/usr/bin/env bash
-# Create or verify the S3 bucket that stores the Terraform state and write
-# terraform/backend.hcl for terraform init. The bucket is kept outside
-# Terraform so that terraform destroy can never delete its own state.
+# Create or verify the S3 bucket for the Terraform state and write terraform/backend.hcl. The bucket
+# stays outside Terraform, so terraform destroy can never delete its own state. An existing bucket is
+# used only when it carries the ownership tags of this project, and its settings are not overwritten.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-BACKEND_CONFIG="${REPO_ROOT}/terraform/backend.hcl"
-readonly SCRIPT_DIR REPO_ROOT BACKEND_CONFIG
+# shellcheck source=scripts/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=scripts/state-lib.sh
+source "${LIB_DIR}/state-lib.sh"
 
-export AWS_PROFILE="${AWS_PROFILE:-karpenter}"
-export AWS_REGION="${AWS_REGION:-us-east-1}"
 readonly NONCURRENT_VERSION_DAYS="${NONCURRENT_VERSION_DAYS:-90}"
-readonly POLICY_SID="DenyInsecureTransport"
-readonly LIFECYCLE_RULE_ID="expire-noncurrent-state-versions"
 
-account_id=""
-bucket=""
+mode="apply"
 problems=0
 
 usage() {
-  cat <<EOF
+  cat <<USAGE
 Usage: $(basename "$0") [--check] [--help]
 
-Create the S3 bucket for the Terraform state if it does not exist, enforce its
-security settings and write terraform/backend.hcl. Safe to run more than once.
+Create the S3 bucket for the Terraform state if it does not exist, add missing
+security settings and write terraform/backend.hcl for the deployment in
+config.env. Safe to run more than once.
 
 Options:
   --check   Verify the bucket, its settings and terraform/backend.hcl without
@@ -32,190 +28,105 @@ Options:
   --help    Show this help
 
 Environment:
-  AWS_PROFILE               AWS CLI profile (default: karpenter)
-  AWS_REGION                Region of the bucket (default: us-east-1)
-  TF_STATE_BUCKET           Bucket name (default: eks-karpenter-tfstate-<account-id>)
   NONCURRENT_VERSION_DAYS   Days to keep old state versions (default: 90)
-EOF
-}
-
-log() {
-  printf '%s\n' "$*"
-}
-
-fail() {
-  printf 'Error: %s\n' "$*" >&2
-  exit 1
+USAGE
 }
 
 s3api() {
   local operation="$1"
   shift
-  aws s3api "${operation}" --bucket "${bucket}" --expected-bucket-owner "${account_id}" "$@"
-}
-
-check_prerequisites() {
-  local tool var
-  for tool in aws jq; do
-    command -v "${tool}" >/dev/null 2>&1 || fail "${tool} is not installed"
-  done
-  for var in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
-    [[ -z "${!var:-}" ]] || fail "${var} is set and would override the ${AWS_PROFILE} profile. Unset it and run again."
-  done
-}
-
-resolve_identity() {
-  local identity
-  identity="$(aws sts get-caller-identity --output json 2>/dev/null)" \
-    || fail "No valid credentials for profile ${AWS_PROFILE}. Run: aws login --profile ${AWS_PROFILE}"
-  account_id="$(jq -r '.Account' <<<"${identity}")"
-  bucket="${TF_STATE_BUCKET:-eks-karpenter-tfstate-${account_id}}"
-  [[ "${bucket}" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || fail "Invalid bucket name: ${bucket}"
-
-  log "Profile:  ${AWS_PROFILE}"
-  log "Identity: $(jq -r '.Arn' <<<"${identity}")"
-  log "Region:   ${AWS_REGION}"
-  log "Bucket:   ${bucket}"
-}
-
-bucket_status() {
-  local output
-  if output="$(s3api head-bucket 2>&1)"; then
-    echo "owned"
-  elif grep -q '(404)' <<<"${output}"; then
-    echo "missing"
-  elif grep -q '(403)' <<<"${output}"; then
-    echo "forbidden"
-  else
-    fail "Cannot check bucket ${bucket}: ${output}"
-  fi
-}
-
-bucket_region() {
-  local region
-  region="$(s3api get-bucket-location --query LocationConstraint --output text)"
-  if [[ "${region}" == "None" || "${region}" == "null" ]]; then
-    region="us-east-1"
-  fi
-  echo "${region}"
+  aws s3api "${operation}" --bucket "${TF_STATE_BUCKET}" --expected-bucket-owner "${AWS_ACCOUNT_ID}" "$@"
 }
 
 create_bucket() {
-  log "Creating bucket ${bucket}"
-  if [[ "${AWS_REGION}" == "us-east-1" ]]; then
-    aws s3api create-bucket --bucket "${bucket}" --object-ownership BucketOwnerEnforced >/dev/null
-  else
-    aws s3api create-bucket --bucket "${bucket}" --object-ownership BucketOwnerEnforced \
-      --create-bucket-configuration "LocationConstraint=${AWS_REGION}" >/dev/null
-  fi
-  aws s3api wait bucket-exists --bucket "${bucket}" --expected-bucket-owner "${account_id}"
+  local location=()
+  log "Creating bucket ${TF_STATE_BUCKET} in ${AWS_REGION}"
+  [[ "${AWS_REGION}" == "us-east-1" ]] \
+    || location=(--create-bucket-configuration "LocationConstraint=${AWS_REGION}")
+  aws s3api create-bucket --bucket "${TF_STATE_BUCKET}" --object-ownership BucketOwnerEnforced \
+    "${location[@]}" >/dev/null
+  aws s3api wait bucket-exists --bucket "${TF_STATE_BUCKET}" --expected-bucket-owner "${AWS_ACCOUNT_ID}"
+  s3api put-bucket-tagging --tagging "$(jq -cn --arg project "${PROJECT}" --arg manager "${BUCKET_MANAGER}" \
+    '{TagSet: [{Key: "Project", Value: $project}, {Key: "ManagedBy", Value: $manager}]}')"
 }
 
-configure_bucket() {
-  log "Enabling versioning"
-  s3api put-bucket-versioning --versioning-configuration Status=Enabled
+# ensure <description> <not-found error code> <read operation> <jq condition> <write arguments...>
+# Accepts a setting that meets the condition and adds a missing one. Any other existing setting is
+# reported and left as it is.
+ensure() {
+  local description="$1" code="$2" operation="$3" condition="$4" status=0
+  shift 4
+  bucket_lookup "${code}" "${operation}" || status=$?
+  if ((status == NOT_FOUND)) || [[ -z "${AWS_RESPONSE}" ]]; then
+    if [[ "${mode}" == "check" ]]; then
+      log "  FAIL  ${description}: not configured"
+      problems=$((problems + 1))
+    else
+      s3api "$@" >/dev/null
+      log "  set   ${description}"
+    fi
+  elif jq -e --arg bucket "arn:${AWS_PARTITION}:s3:::${TF_STATE_BUCKET}" "${condition}" <<<"${AWS_RESPONSE}" >/dev/null; then
+    log "  ok    ${description}"
+  else
+    log "  FAIL  ${description}: the bucket has a different setting, which is not overwritten"
+    problems=$((problems + 1))
+  fi
+}
 
-  log "Enabling default encryption (SSE-S3)"
-  s3api put-bucket-encryption --server-side-encryption-configuration \
-    '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
-
-  log "Blocking all public access"
-  s3api put-public-access-block --public-access-block-configuration \
-    BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
-
-  log "Denying requests that do not use TLS"
-  s3api put-bucket-policy --policy "$(jq -n --arg bucket "${bucket}" --arg sid "${POLICY_SID}" '{
+ensure_settings() {
+  local policy lifecycle
+  policy="$(jq -cn --arg bucket "arn:${AWS_PARTITION}:s3:::${TF_STATE_BUCKET}" '{
     Version: "2012-10-17",
     Statement: [{
-      Sid: $sid,
+      Sid: "DenyInsecureTransport",
       Effect: "Deny",
       Principal: "*",
       Action: "s3:*",
-      Resource: ["arn:aws:s3:::\($bucket)", "arn:aws:s3:::\($bucket)/*"],
+      Resource: [$bucket, $bucket + "/*"],
       Condition: {Bool: {"aws:SecureTransport": "false"}}
     }]
   }')"
-
-  log "Expiring state versions older than ${NONCURRENT_VERSION_DAYS} days"
-  s3api put-bucket-lifecycle-configuration --lifecycle-configuration "$(jq -n \
-    --arg id "${LIFECYCLE_RULE_ID}" --argjson days "${NONCURRENT_VERSION_DAYS}" '{
+  lifecycle="$(jq -cn --argjson days "${NONCURRENT_VERSION_DAYS}" '{
     Rules: [{
-      ID: $id,
+      ID: "expire-noncurrent-state-versions",
       Status: "Enabled",
       Filter: {Prefix: ""},
       NoncurrentVersionExpiration: {NoncurrentDays: $days},
       Expiration: {ExpiredObjectDeleteMarker: true},
       AbortIncompleteMultipartUpload: {DaysAfterInitiation: 7}
     }]
-  }')" >/dev/null
+  }')"
 
-  log "Tagging bucket"
-  s3api put-bucket-tagging --tagging \
-    '{"TagSet":[{"Key":"Project","Value":"eks-karpenter-terraform"},{"Key":"ManagedBy","Value":"scripts/bootstrap-state.sh"}]}'
-}
-
-write_backend_config() {
-  cat >"${BACKEND_CONFIG}" <<EOF
-# Generated by scripts/bootstrap-state.sh. Not committed because the bucket name contains the AWS account ID.
-bucket = "${bucket}"
-region = "${AWS_REGION}"
-EOF
-  log "Wrote ${BACKEND_CONFIG#"${REPO_ROOT}/"}"
-}
-
-has_versioning() {
-  [[ "$(s3api get-bucket-versioning --query Status --output text)" == "Enabled" ]]
-}
-
-has_encryption() {
-  s3api get-bucket-encryption --output json \
-    | jq -e 'any(.ServerSideEncryptionConfiguration.Rules[]; .ApplyServerSideEncryptionByDefault.SSEAlgorithm | IN("AES256", "aws:kms", "aws:kms:dsse"))'
-}
-
-blocks_public_access() {
-  s3api get-public-access-block --output json \
-    | jq -e '.PublicAccessBlockConfiguration | [.BlockPublicAcls, .IgnorePublicAcls, .BlockPublicPolicy, .RestrictPublicBuckets] | all'
-}
-
-denies_insecure_transport() {
-  s3api get-bucket-policy --query Policy --output text \
-    | jq -e --arg sid "${POLICY_SID}" 'any(.Statement[]; .Sid == $sid and .Effect == "Deny")'
-}
-
-has_lifecycle_rule() {
-  s3api get-bucket-lifecycle-configuration --output json \
-    | jq -e --arg id "${LIFECYCLE_RULE_ID}" 'any(.Rules[]; .ID == $id and .Status == "Enabled")'
-}
-
-backend_config_matches() {
-  grep -qx "bucket = \"${bucket}\"" "${BACKEND_CONFIG}" \
-    && grep -qx "region = \"${AWS_REGION}\"" "${BACKEND_CONFIG}"
-}
-
-check() {
-  local description="$1"
-  shift
-  if "$@" >/dev/null 2>&1; then
-    log "  ok    ${description}"
-  else
-    log "  FAIL  ${description}"
-    problems=$((problems + 1))
-  fi
-}
-
-verify() {
-  log "Verifying"
-  check "versioning enabled" has_versioning
-  check "default encryption enabled" has_encryption
-  check "public access blocked" blocks_public_access
-  check "TLS-only bucket policy" denies_insecure_transport
-  check "lifecycle rule for old state versions" has_lifecycle_rule
-  check "terraform/backend.hcl points at the bucket" backend_config_matches
-  ((problems == 0)) || fail "${problems} check(s) failed. Run $(basename "$0") without --check to fix them."
+  log "Bucket settings"
+  # The conditions are jq programs
+  # shellcheck disable=SC2016
+  {
+    ensure "versioning" "" get-bucket-versioning '.Status == "Enabled"' \
+      put-bucket-versioning --versioning-configuration Status=Enabled
+    ensure "default encryption" ServerSideEncryptionConfigurationNotFoundError get-bucket-encryption \
+      '.ServerSideEncryptionConfiguration.Rules
+        | any(.ApplyServerSideEncryptionByDefault.SSEAlgorithm | IN("AES256", "aws:kms", "aws:kms:dsse"))' \
+      put-bucket-encryption --server-side-encryption-configuration \
+      '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+    ensure "public access block" NoSuchPublicAccessBlockConfiguration get-public-access-block \
+      '.PublicAccessBlockConfiguration
+        | .BlockPublicAcls and .IgnorePublicAcls and .BlockPublicPolicy and .RestrictPublicBuckets' \
+      put-public-access-block --public-access-block-configuration \
+      BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+    ensure "TLS-only bucket policy" NoSuchBucketPolicy get-bucket-policy \
+      '.Policy | fromjson | [.Statement] | flatten
+        | any(.Effect == "Deny" and .Action == "s3:*" and .Principal == "*"
+            and ([.Resource] | flatten | contains([$bucket, $bucket + "/*"]))
+            and (.Condition.Bool["aws:SecureTransport"] | tostring) == "false")' \
+      put-bucket-policy --policy "${policy}"
+    ensure "expiry of old state versions" NoSuchLifecycleConfiguration get-bucket-lifecycle-configuration \
+      '.Rules | any(.Status == "Enabled" and .NoncurrentVersionExpiration.NoncurrentDays > 0)' \
+      put-bucket-lifecycle-configuration --lifecycle-configuration "${lifecycle}"
+  }
 }
 
 main() {
-  local mode="apply" status region
+  local status=0
   case "${1:-}" in
     "") ;;
     --check) mode="check" ;;
@@ -228,40 +139,28 @@ main() {
       exit 2
       ;;
   esac
-  (($# <= 1)) || {
-    usage >&2
-    exit 2
-  }
 
-  check_prerequisites
-  resolve_identity
+  require_deployment
+  log "Deployment: ${DEPLOYMENT_ID}"
+  log "Identity:   ${IDENTITY_ARN}"
+  log "State:      s3://${TF_STATE_BUCKET}/$(state_key)"
 
-  status="$(bucket_status)" || exit 1
-  case "${status}" in
-    forbidden)
-      fail "Bucket ${bucket} exists but is not owned by account ${account_id}. Set TF_STATE_BUCKET to another name."
-      ;;
-    missing)
-      [[ "${mode}" == "apply" ]] || fail "Bucket ${bucket} does not exist. Run $(basename "$0") to create it."
-      create_bucket
-      ;;
-    owned)
-      region="$(bucket_region)"
-      [[ "${region}" == "${AWS_REGION}" ]] || fail "Bucket ${bucket} is in ${region}, not ${AWS_REGION}. Set AWS_REGION=${region}."
-      log "Bucket ${bucket} already exists in this account"
-      ;;
-  esac
-
-  if [[ "${mode}" == "apply" ]]; then
-    configure_bucket
-    write_backend_config
+  find_state_bucket || status=$?
+  if ((status == NOT_FOUND)); then
+    [[ "${mode}" == "apply" ]] || fail "Bucket ${TF_STATE_BUCKET} does not exist. Run make bootstrap to create it."
+    create_bucket
+    find_state_bucket || fail "Bucket ${TF_STATE_BUCKET} was created but cannot be read yet. Run make bootstrap again."
   fi
 
-  verify
+  ensure_settings
+  ((problems == 0)) || fail "${problems} bucket setting(s) do not meet the requirements. See docs/operations.md."
 
   if [[ "${mode}" == "apply" ]]; then
-    log "State backend ready. Initialise Terraform with:"
-    log "  terraform -chdir=terraform init -backend-config=backend.hcl"
+    backend_config >"${BACKEND_CONFIG}"
+    log "Wrote terraform/backend.hcl. Initialise Terraform with: make init"
+  else
+    backend_config_matches || fail "terraform/backend.hcl is missing or was written for another deployment. Run make bootstrap."
+    log "terraform/backend.hcl matches the deployment"
   fi
 }
 

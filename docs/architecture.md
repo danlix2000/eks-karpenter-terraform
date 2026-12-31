@@ -1,21 +1,25 @@
 # Architecture
 
-This document explains how the environment is built and why. The README gives the overview diagram.
+This document describes the components of the implementation, how they work together and which trade-offs the design accepts.
+
+![Architecture: Terraform state in Amazon S3, the EKS control plane, a VPC with private, public and intra subnets, the system node group with Karpenter, workload nodes launched through Amazon EC2 Fleet, and interruption events that reach Karpenter through Amazon EventBridge and Amazon SQS](images/architecture.png)
 
 ## Components
 
-| Layer | Resource | Defined in |
+| Layer | Resources | Defined in |
 |---|---|---|
-| State | S3 bucket with versioning, SSE-S3, TLS-only policy and native lockfile | `scripts/bootstrap-state.sh`, `terraform/backend.tf` |
-| Network | VPC with private, public and intra subnets in three zones, one NAT gateway, VPC flow logs | `terraform/vpc.tf` |
-| Control plane | EKS 1.37, authentication mode `API`, KMS envelope encryption, all five log types | `terraform/eks.tf` |
-| Add-ons | `vpc-cni`, `eks-pod-identity-agent`, `kube-proxy`, `coredns`, `eks-node-monitoring-agent` | `terraform/eks.tf` |
-| System capacity | Managed node group, 2 x `t4g.medium`, AL2023 arm64 | `terraform/eks.tf` |
-| Karpenter AWS resources | Controller IAM role and policy, Pod Identity association, node IAM role, access entry, SQS queue, EventBridge rules | `terraform/karpenter.tf` |
-| Karpenter controller | `karpenter-crd` and `karpenter` Helm charts in `kube-system` | `terraform/helm.tf` |
-| Fault injection | FIS experiment template and role for Spot interruptions | `terraform/fis.tf` |
-| Karpenter configuration | `default` EC2NodeClass and `general` NodePool | `kubernetes/karpenter/` |
-| Test resources | Scenario NodePools, workloads and alpha resources | `tests/scenarios/` |
+| State | S3 bucket with versioning, encryption, TLS-only policy and native state locking | [scripts/bootstrap-state.sh](../scripts/bootstrap-state.sh), [terraform/backend.tf](../terraform/backend.tf) |
+| Network | VPC with private, public and intra subnets in three Availability Zones, one NAT gateway, VPC flow logs | [terraform/vpc.tf](../terraform/vpc.tf) |
+| Control plane | Amazon EKS 1.37, access entries, KMS encryption of Kubernetes secrets, all five log types | [terraform/eks.tf](../terraform/eks.tf) |
+| Add-ons | `vpc-cni`, `eks-pod-identity-agent`, `kube-proxy`, `coredns`, `eks-node-monitoring-agent` | [terraform/eks.tf](../terraform/eks.tf) |
+| System capacity | Managed node group with two `t4g.medium` instances, AL2023 for arm64 | [terraform/eks.tf](../terraform/eks.tf) |
+| Karpenter access | Controller role, EKS Pod Identity association, node role with access entry, SQS queue, EventBridge rules | [terraform/karpenter.tf](../terraform/karpenter.tf) |
+| Karpenter controller | Helm charts `karpenter-crd` and `karpenter` in `kube-system` | [terraform/helm.tf](../terraform/helm.tf) |
+| Fault injection | AWS FIS experiment template and role for Spot interruptions | [terraform/fis.tf](../terraform/fis.tf) |
+| Node configuration | EC2NodeClass `default` and NodePool `general` | [kubernetes/karpenter/](../kubernetes/karpenter/) |
+| Workload capacity | EC2 instances that Karpenter launches and terminates | Not in the Terraform state |
+
+Terraform creates the AWS resources and the two Helm releases. The Karpenter custom resources are applied with `kubectl` after the CRDs exist.
 
 ## Network
 
@@ -23,100 +27,95 @@ This document explains how the environment is built and why. The README gives th
 |---|---|---|
 | Private | `10.0.0.0/20`, `10.0.16.0/20`, `10.0.32.0/20` | System nodes and Karpenter nodes. Tagged `karpenter.sh/discovery` |
 | Public | `10.0.48.0/24`, `10.0.49.0/24`, `10.0.50.0/24` | NAT gateway and internet-facing load balancers |
-| Intra | `10.0.52.0/24`, `10.0.53.0/24`, `10.0.54.0/24` | EKS control plane network interfaces, no internet route |
+| Intra | `10.0.52.0/24`, `10.0.53.0/24`, `10.0.54.0/24` | Network interfaces of the EKS control plane, without an internet route |
 
-- The private subnets are `/20` because the VPC CNI gives every pod an IP address from the node subnet. Each subnet has about 4,000 addresses, enough for the largest scenario.
-- Availability Zones come from the `aws_availability_zones` data source. The first three zones that need no opt-in are used. No zone name is hard-coded.
-- One NAT gateway serves all three zones, so outbound traffic depends on one zone. This is acceptable for a short-lived demonstration. A production cluster uses one NAT gateway per zone, see [production.md](production.md#changes-from-this-demonstration).
-- VPC flow logs go to CloudWatch Logs with a one-minute aggregation interval and 7-day retention.
+- The Amazon VPC CNI plugin gives every pod an address from the subnet of its node. The private subnets are therefore `/20` blocks with about 4,000 addresses each.
+- The data source `aws_availability_zones` provides the zones. The first three zones that need no opt-in are used.
+- One NAT gateway serves all three zones. If its zone fails, the nodes in every zone lose outbound access. The Karpenter controller then cannot reach the AWS APIs, and nodes cannot pull images.
+- VPC flow logs go to CloudWatch Logs with an aggregation interval of one minute.
 
 ## Control plane and access
 
-- **Authentication mode `API`:** cluster access uses EKS access entries only. The `aws-auth` ConfigMap is not read. The identity that runs Terraform receives cluster admin through `enable_cluster_creator_admin_permissions`. The Karpenter node role has an `EC2_LINUX` access entry created by the Karpenter submodule.
-- **Endpoint:** both the public and the private endpoint are enabled. The public endpoint accepts only the operator's `/32`, which `make plan` detects from `checkip.amazonaws.com`. `0.0.0.0/0` is rejected by variable validation. Nodes reach the API through the private endpoint.
-- **Encryption:** Kubernetes secrets are envelope-encrypted with a customer managed KMS key. Its deletion window is 7 days instead of the module default of 30.
-- **Logs:** `api`, `audit`, `authenticator`, `controllerManager` and `scheduler` logs go to CloudWatch Logs with 7-day retention instead of the module default of 90.
-- **Upgrade policy:** `STANDARD`, so the cluster never enters paid extended support without a deliberate change.
+- **Authentication:** the mode `API` allows cluster access only through EKS access entries. The `aws-auth` ConfigMap is not read. The identity that runs Terraform becomes cluster administrator, and the Karpenter node role has an entry of type `EC2_LINUX`.
+- **API endpoint:** nodes use the private endpoint. The public endpoint accepts only the IP address of the operator, which `make plan` detects. Terraform rejects `0.0.0.0/0`.
+- **Encryption:** a customer managed KMS key encrypts Kubernetes secrets. AWS deletes the key seven days after the cluster is destroyed.
+- **Logs:** the `api`, `audit`, `authenticator`, `controllerManager` and `scheduler` logs go to CloudWatch Logs and are kept for seven days.
+- **Support policy:** `STANDARD`. EKS upgrades the control plane automatically when standard support for its Kubernetes version ends.
 
 ## System node group
 
-Karpenter must not run on capacity it manages, because it could then consolidate the node it runs on. A small managed node group therefore hosts the controller and CoreDNS:
+Karpenter must not run on nodes that it manages, because it could disrupt itself. A managed node group with two Graviton instances therefore hosts the controller and CoreDNS:
 
-- 2 x `t4g.medium` (Graviton), minimum 2, maximum 3.
-- Label `karpenter.sh/controller=true`, which the Karpenter Helm values use as a node selector.
-- Taint `CriticalAddonsOnly=true:NoSchedule`, so test workloads never land here. CoreDNS and the Karpenter controller tolerate it.
-- IMDSv2 required with a hop limit of 1, encrypted gp3 root volume, SSM managed instance policy.
+- The label `karpenter.sh/controller=true` attracts the controller. The taint `CriticalAddonsOnly=true:NoSchedule` keeps other workloads away.
+- The Karpenter chart places its two replicas on different nodes, spreads them across zones, adds a PodDisruptionBudget and excludes nodes that belong to a NodePool.
+- The nodes require IMDSv2 with a hop limit of 1, use encrypted gp3 volumes and are reachable through AWS Systems Manager. There are no SSH keys.
 
 ## Karpenter controller
 
 | Setting | Value | Reason |
 |---|---|---|
-| Version | 1.16.0 | Latest stable release. Kubernetes 1.37 needs Karpenter 1.15 or later |
-| Namespace | `kube-system` | Follows the Karpenter getting started guide for EKS |
-| Replicas | 2 (chart default) | Leader election, one active controller |
-| Credentials | EKS Pod Identity | No OIDC provider or IRSA annotations. IRSA is disabled in the EKS module |
-| `AWS_REGION` environment variable | Set explicitly | The hop limit of 1 blocks pod access to instance metadata, so the region cannot be discovered there |
-| `dnsPolicy` | `Default` | Karpenter can start before CoreDNS is available |
-| Resources | 250m CPU and 512 MiB requested, 1 GiB memory limit | Fits two replicas on the system nodes with room for CoreDNS |
-| Feature gates | `nodeRepair`, `nodeOverlay`, `staticCapacity`, `capacityBuffer`, `spotToSpotConsolidation` | Alpha features shown by scenarios 03 and 08 to 11 |
+| Version | 1.16.0 | Kubernetes 1.37 requires Karpenter 1.15 or later |
+| Namespace | `kube-system` | Follows the Karpenter installation guide for EKS |
+| Replicas | 2 | One active controller, elected by leader election |
+| Credentials | EKS Pod Identity | No IAM OIDC provider and no stored keys |
+| `AWS_REGION` | Set explicitly | The hop limit of 1 keeps the pod from reading the region from the instance metadata |
+| `dnsPolicy` | `Default` | Karpenter can start before CoreDNS runs |
+| Resources | 250m CPU and 512 MiB requested, limit of 1 GiB memory | Two replicas fit on the system nodes beside CoreDNS |
+| Feature gates | Five alpha gates | Required by scenarios 03 and 08 to 11 |
 
-The CRD chart is a separate Helm release, installed first, so CRD upgrades are explicit. The controller release skips CRDs.
+The CRDs are a separate Helm release that is installed first, which makes a CRD upgrade an explicit step. [karpenter-configuration.md](karpenter-configuration.md) describes the NodePools, the EC2NodeClass and the feature gates.
 
-## IAM
+## IAM roles
 
-| Role | Trusted by | Purpose |
+| Role | Trusted service | Purpose |
 |---|---|---|
-| `<cluster>-karpenter-controller` | EKS Pod Identity (`pods.eks.amazonaws.com`) | Launch and terminate instances, manage instance profiles, read the SQS queue, read pricing and SSM parameters. Attached as an inline policy because it exceeds the 6,144-character limit of a customer managed policy |
-| `<cluster>-karpenter-node` | EC2 | Node role for Karpenter instances, with the `AmazonEKSWorkerNodePolicy`, `AmazonEKS_CNI_Policy`, `AmazonEC2ContainerRegistryPullOnly` and `AmazonSSMManagedInstanceCore` policies |
-| `<cluster>-system-node` | EC2 | Node role for the system node group |
-| `<cluster>-vpc-flow-log` | VPC flow logs | Write flow logs to CloudWatch Logs |
-| `<cluster>-fis` | AWS FIS, limited to this account | Send Spot interruption notices, only to instances tagged `kubernetes.io/cluster/<cluster>=owned` |
+| `<cluster>-karpenter-controller` | EKS Pod Identity | Launches and terminates instances, manages instance profiles, reads the interruption queue, prices and SSM parameters |
+| `<cluster>-karpenter-node` | Amazon EC2 | Role of the Karpenter nodes, with the AWS managed policies for worker nodes, the VPC CNI plugin, image pulls and Systems Manager |
+| `<cluster>-system-node` | Amazon EC2 | Role of the system node group |
+| `<cluster>-vpc-flow-log` | VPC flow logs | Writes the flow logs |
+| `<cluster>-fis` | AWS FIS in this account | Sends Spot interruption notices to instances of this cluster only |
 
-The node role name is fixed (no random suffix) because the EC2NodeClass references it by name. The controller policy from the Karpenter submodule scopes `iam:PassRole` to the node role and scopes instance actions to resources tagged for this cluster.
+- The controller policy is attached as an inline policy, because it is longer than the 6,144 characters that a managed policy allows.
+- The policy limits `iam:PassRole` to the node role, and actions on instances to resources that carry the tags of this cluster.
+- The EC2NodeClass refers to the node role by name, so the role name has no random suffix.
 
-## Interruption handling
+## Interruption events
 
-![Interruption handling sequence: EC2 sends a Spot interruption warning to EventBridge, a rule forwards it to the SQS queue, Karpenter receives it by long polling, taints and drains the node, launches replacement capacity and terminates the interrupted instance after the pods are rescheduled](images/interruption-handling.png)
+Five EventBridge rules forward Spot interruption warnings, rebalance recommendations, instance state changes, capacity reservation warnings and AWS Health events to one SQS queue. The queue uses SQS managed encryption, accepts messages only from EventBridge and SQS, and denies requests without TLS. [Interruption handling](karpenter-configuration.md#interruption-handling) explains how Karpenter reacts.
 
-EventBridge rules forward five event types to the queue: Spot interruption warnings, EC2 instance rebalance recommendations, instance state changes, Capacity Reservation interruption warnings and AWS Health events. The queue uses SQS managed encryption and a policy that accepts messages only from EventBridge and SQS. Scenario 07 triggers the flow with AWS FIS.
+The rules match the events of all instances in the region. Karpenter ignores messages about instances that it does not manage.
 
-## Node configuration
+## Deployment identity
 
-The `default` EC2NodeClass:
+An AWS account can hold several deployments and unrelated projects. The account, the region and the cluster name identify a deployment:
 
-- AMI: AL2023 pinned with an alias such as `al2023@v20261216`. Using `al2023@latest` would roll every node whenever AWS publishes an AMI. A pinned alias makes AMI changes deliberate, and scenario 05 shows how a change rolls out through drift.
-- Subnets and security groups: selected by the tag `karpenter.sh/discovery=<cluster>`.
-- Metadata: IMDSv2 required, hop limit 1, so pods cannot use the node role credentials.
-- Storage: 20 GiB encrypted gp3 root volume.
-- Tags: `Project`, `Environment`, `ManagedBy` and `Cluster`. Karpenter adds its own tags, including `karpenter.sh/nodepool` and `kubernetes.io/cluster/<cluster>`.
+| Element | Value |
+|---|---|
+| Deployment ID | `<account>/<region>/<cluster>`, shown by every preview |
+| Configuration | `config.env`, the only source for the account, the profile, the region and the cluster name |
+| State bucket | `eks-karpenter-tfstate-<account>`, with the ownership tags `Project` and `ManagedBy` |
+| State key | `eks-karpenter-terraform/<region>/<cluster>/terraform.tfstate` |
+| Kubeconfig | `.kube/<cluster>.config` in the repository, with a context named after the cluster |
+| Resource tags | `Project`, `Cluster` and `ManagedBy` on every resource that Terraform creates |
+| Karpenter tags | `kubernetes.io/cluster/<cluster>=owned` and `karpenter.sh/nodepool` on every instance that Karpenter launches |
 
-The `general` NodePool:
+The scripts verify these elements before they change or delete anything. [Operations](operations.md#safeguards) lists the checks.
 
-- amd64 and arm64, Spot and on-demand, instance categories c, m and r, generation 6 or newer, up to 16 vCPUs.
-- At least five instance families in every launch request (`minValues`), which keeps Spot diversity high. The broad requirements also give single-node Spot-to-Spot consolidation (alpha) the 15 cheaper instance types it needs.
-- `expireAfter: 168h` and `terminationGracePeriod: 1h`.
-- Consolidation `WhenEmptyOrUnderutilized` after 1 minute, with a budget of 20% of nodes.
-- Limits of 64 vCPUs and 256 GiB memory to cap spend.
+A cluster name can be used only once in an account, also across regions, because the names of the IAM roles contain it and IAM is a global service.
 
 ## Test isolation
 
-Every scenario except 01 to 03 creates its own NodePool with a taint `scenario=<name>:NoSchedule` and a matching label. Test pods tolerate the taint and select the label. This keeps each scenario's nodes separate, so a scenario cannot move pods of another one, and the clean-up of one NodePool cannot affect the rest. All test pods run in the `karpenter-tests` namespace, which enforces the `restricted` Pod Security Standards profile.
-
-## Naming and tagging
-
-- Resource names start with the cluster name, so several environments can share an account.
-- The AWS provider applies `Project`, `Cluster`, `Environment`, `ManagedBy` and `Repository` tags to every resource Terraform creates.
-- Karpenter-launched instances, volumes and launch templates carry `kubernetes.io/cluster/<cluster>=owned`. The root volumes of the system node group do not inherit the provider tags, and EKS tags them with `eks:cluster-name` instead. `make verify-clean` uses all three tags to find leftovers.
+Scenarios 04 to 11 create a NodePool each, with the taint `scenario=<name>:NoSchedule` and a matching label. Their pods tolerate the taint and select the label, so the nodes of two scenarios never mix. All test pods run in the namespace `karpenter-tests`, which enforces the `restricted` Pod Security Standard.
 
 ## Design decisions
 
 | Decision | Alternative | Reason |
 |---|---|---|
-| Self-managed Karpenter | EKS Auto Mode | Shows controller configuration, IAM, interruption handling and alpha features that Auto Mode does not expose |
-| Karpenter custom resources applied with `kubectl` | Terraform `kubernetes_manifest` | `kubernetes_manifest` needs the CRDs at plan time, which breaks a single-apply build. Scenarios also need to change these resources during tests |
-| EKS Pod Identity | IRSA | No OIDC provider to manage, simpler trust policy, recommended by AWS for new clusters |
-| S3 native lockfile | DynamoDB lock table | Supported since Terraform 1.10, one fewer resource |
-| State bucket created by a script | Bucket in the same Terraform root | The bucket must exist before `terraform init`, and `terraform destroy` must never delete its own state |
-| Modules pinned to exact versions | `~>` constraints | The lock file pins providers but not modules |
-| Single NAT gateway | One per Availability Zone | Enough for a short-lived test environment, see [Network](#network) |
-| Short-lived environment | Long-running cluster | The goal is to test Karpenter features, then remove every resource |
+| Self-managed Karpenter | EKS Auto Mode | Gives access to the controller version, the feature gates, the IAM configuration and the node AMI |
+| Custom resources applied with `kubectl` | Terraform `kubernetes_manifest` | `kubernetes_manifest` needs the CRDs during the plan, which rules out a single apply |
+| EKS Pod Identity | IAM roles for service accounts | No OIDC provider and a simpler trust policy |
+| State bucket created by a script | Bucket in the same Terraform configuration | The bucket must exist before `terraform init`, and a destroy must never delete its own state |
+| S3 native state locking | DynamoDB lock table | One resource less. Available since Terraform 1.10 |
+| Modules pinned to exact versions | Version ranges | The provider lock file does not cover modules |
+| One NAT gateway | One NAT gateway per zone | Keeps the footprint small. The network then depends on one zone |
+| Public API endpoint for one address | Private endpoint only | Needs no VPN or bastion host. [Production considerations](production.md#limitations) describe the consequences |

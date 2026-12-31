@@ -35,7 +35,7 @@ spec:
         - key: karpenter.k8s.aws/instance-cpu
           operator: In
           values: ["2"]
-      # Short values for the demonstration. Production NodePools use days, for example 720h.
+      # Short values that suit a test. The default of expireAfter is 720h.
       expireAfter: 10m
       terminationGracePeriod: 5m
   limits:
