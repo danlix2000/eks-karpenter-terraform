@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
 
+# The jobs only read the repository. No job has cloud credentials or repository secrets.
 permissions:
   contents: read
 
@@ -12,86 +13,90 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  TERRAFORM_VERSION: 1.17.3
-  TFLINT_VERSION: v0.66.0
-  TRIVY_VERSION: v0.77.0
-  CHECKOV_VERSION: 3.4.15
-  HELM_VERSION: v4.3.3
-  KUBECONFORM_VERSION: v0.8.0
-  KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
-
 jobs:
   terraform:
     name: Terraform
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
-          terraform_version: ${{ env.TERRAFORM_VERSION }}
-          terraform_wrapper: false
+          persist-credentials: false
 
-      - name: terraform fmt
-        run: terraform -chdir=terraform fmt -check -recursive
-
-      - name: terraform validate
+      - name: Install pinned tools
         run: |
-          terraform -chdir=terraform init -backend=false -input=false
-          terraform -chdir=terraform validate
+          ./scripts/install-tools.sh "${RUNNER_TEMP}/bin" terraform tflint
+          echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
 
-      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
-        with:
-          tflint_version: ${{ env.TFLINT_VERSION }}
+      # Fails when the lock file does not cover the provider constraints and checksums
+      - name: Initialise with the committed provider lock file
+        run: terraform -chdir=terraform init -backend=false -input=false -lockfile=readonly
 
-      - name: tflint
+      - name: Check formatting, validate and run tflint
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          tflint --chdir=terraform --config="${GITHUB_WORKSPACE}/.tflint.hcl" --init
-          tflint --chdir=terraform --config="${GITHUB_WORKSPACE}/.tflint.hcl"
+        run: make lint-terraform
 
-      - name: trivy config
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      - name: Test the module with mocked providers
+        run: make test-terraform
+
+  security:
+    name: Security scans
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # checkov publishes no release binaries, so the image is pinned by digest and runs without network access
+      CHECKOV: >-
+        docker run --rm --network none --env LOG_LEVEL --volume ${{ github.workspace }}:/src:ro --workdir /src
+        bridgecrew/checkov:3.4.15@sha256:acd111fb24e3d81856817aa2fbd113f39f0d40fcc895fb7670e5421731a053bc
+    steps:
+      # gitleaks scans the whole history
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          version: ${{ env.TRIVY_VERSION }}
-          scan-type: config
-          scan-ref: terraform
-          skip-dirs: terraform/.terraform/modules/*/examples
-          exit-code: "1"
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: checkov
+      - name: Install pinned tools
         run: |
-          pipx install "checkov==${CHECKOV_VERSION}"
-          LOG_LEVEL=ERROR checkov --directory terraform --framework terraform --quiet --compact
+          ./scripts/install-tools.sh "${RUNNER_TEMP}/bin" gitleaks terraform trivy
+          echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
+
+      - name: Run trivy, checkov and gitleaks
+        run: make lint-security
 
   manifests:
     name: Kubernetes manifests
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
-          version: ${{ env.HELM_VERSION }}
+          persist-credentials: false
 
-      - name: Install kubeconform
+      - name: Install pinned tools
         run: |
-          curl -fsSLo kubeconform.tar.gz \
-            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
-          echo "${KUBECONFORM_SHA256}  kubeconform.tar.gz" | sha256sum --check
-          sudo tar -xzf kubeconform.tar.gz -C /usr/local/bin kubeconform
-          rm kubeconform.tar.gz
+          ./scripts/install-tools.sh "${RUNNER_TEMP}/bin" helm kubeconform yq
+          echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
 
-      - name: Validate manifests against Kubernetes and Karpenter schemas
-        run: ./scripts/validate-manifests.sh
+      - name: Validate the manifests and the karpenter chart against Kubernetes and Karpenter schemas
+        run: make lint-manifests
 
   scripts:
-    name: Scripts
+    name: Scripts and guards
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: shellcheck
-        run: shellcheck -x scripts/*.sh tests/lib.sh tests/scenarios/*/run.sh
+      - name: Install pinned tools
+        run: |
+          ./scripts/install-tools.sh "${RUNNER_TEMP}/bin" shellcheck
+          echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
+
+      - name: Run shellcheck and check the documentation links
+        run: make lint-scripts lint-docs
+
+      - name: Test the safety guards with stubbed commands
+        run: make test-guards

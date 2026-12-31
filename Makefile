@@ -6,10 +6,12 @@ MAKEFLAGS += --no-print-directory
 # The deployment comes from config.env. The scripts check it before they reach AWS or the cluster.
 TF := terraform -chdir=terraform
 TRIVY_SKIP_DIRS := terraform/.terraform/modules/*/examples
+CHECKOV ?= checkov
 CONFIRM_OPTION = $(if $(CONFIRM),--confirm $(CONFIRM))
 
-.PHONY: help bootstrap preflight fmt validate lint test-guards test-terraform init plan apply kubeconfig \
-	karpenter test test-cleanup test-list destroy-preview destroy verify-clean delete-state clean
+.PHONY: help bootstrap preflight fmt validate lint lint-terraform lint-security lint-manifests lint-scripts \
+	lint-docs test-guards test-terraform init plan apply kubeconfig karpenter test test-cleanup test-list \
+	destroy-preview destroy verify-clean delete-state clean
 
 help: ## List the available targets
 	@printf 'Usage: make <target> [SCENARIO=<name>] [CONFIRM=<account>/<region>/<cluster>]\n\n'
@@ -25,17 +27,29 @@ fmt: ## Format the Terraform code
 	$(TF) fmt -recursive
 
 validate: ## Validate the Terraform code without the remote backend
-	@if [[ ! -d terraform/.terraform/modules ]]; then $(TF) init -backend=false -input=false >/dev/null; fi
+	@if [[ ! -d terraform/.terraform/modules ]]; then $(TF) init -backend=false -input=false -lockfile=readonly >/dev/null; fi
 	$(TF) validate
 
-lint: validate ## Run all local checks: fmt, tflint, trivy, checkov, shellcheck and kubeconform
+lint: lint-terraform lint-security lint-manifests lint-scripts lint-docs ## Run all static checks, in parallel with make -j
+
+lint-terraform: validate ## Check the Terraform formatting, validate and run tflint
 	$(TF) fmt -check -recursive
 	tflint --chdir=terraform --config="$(CURDIR)/.tflint.hcl" --init >/dev/null
 	tflint --chdir=terraform --config="$(CURDIR)/.tflint.hcl"
+
+lint-security: validate ## Scan the Terraform code with trivy and checkov, and the Git history with gitleaks
 	trivy config --quiet --exit-code 1 --skip-dirs '$(TRIVY_SKIP_DIRS)' --skip-files 'terraform/tfplan*' terraform
-	LOG_LEVEL=ERROR checkov --directory terraform --framework terraform --quiet --compact
-	shellcheck -x scripts/*.sh tests/lib.sh tests/scenarios/*/run.sh tests/guards/*.sh tests/guards/stubs/*
+	LOG_LEVEL=ERROR $(CHECKOV) --directory terraform --framework terraform --quiet --compact
+	gitleaks git --no-banner --redact .
+
+lint-manifests: ## Render and validate the Kubernetes manifests and the karpenter chart
 	./scripts/validate-manifests.sh
+
+lint-scripts: ## Run shellcheck on all scripts
+	shellcheck -x scripts/*.sh tests/lib.sh tests/scenarios/*/run.sh tests/guards/*.sh tests/guards/stubs/*
+
+lint-docs: ## Check the links and anchors in the documentation
+	./scripts/check-links.sh
 
 test-guards: ## Test the safety guards offline with stubbed AWS, Kubernetes and Terraform commands
 	./tests/guards/run.sh
